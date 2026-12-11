@@ -149,3 +149,34 @@ librespot fork：
 插件：
 
 - `index.js` 现有 Web API 与 `remote*` 导出、`stream` 导出
+
+## 9. 已知问题与体验改进记录（2026-12-12）
+
+### 9.1 Bug：`client_token` 过期导致一直提示登录 Spotify（已修复）
+
+- **现象**：长期使用后重启 helper，播放时反复弹出 Spotify 配对登录页面，批准后仍继续提示登录。
+- **根因**：
+  1. `helper/state.go` 将 `client_token` 持久化到 `audio-state.json` 但未记录过期时间；`helper/session.go` 仅在为空时拉取，永不刷新。过期后 `login5.spotify.com/v3/login` 返回 `HTTP 401`（`client-token-error: EXPIRED_CLIENTTOKEN`）。
+  2. `POST /auth/start?new=1` 清空了 `username` / `credentials`，但未清空过期的 `client_token`，导致重新配对后 `login5` 依然 401 失败且不保存新凭证。
+  3. `index.js` 的 `waitForAudio` 遇到任何 `auth.state === "error"` 都会触发 `/auth/start?new=1`，把非凭证类错误放大成“清凭证 + 反复弹窗登录”的死循环。
+  4. `helper/session.go` 的 `connect()` 失败未写日志，排查困难。
+- **落地修复**：记录 `client_token_refresh_at` / `client_token_expires_at`（旧版无时间戳缓存自动刷新），`login5` 返回 401 时刷新 `client_token` 并重试一次（保留音频凭证），长驻会话拦截 `EXPIRED_CLIENTTOKEN` 自动重连，补齐错误日志，且 `waitForAudio` 仅先做不带 `new=1` 的普通重连。
+
+### 9.2 体验问题：希望固定 `client_id`，避免每个用户手动创建和填写（已调研）
+
+- **诉求**：不想让用户去 Spotify Developer Dashboard 建 App 并手动填 `client_id`，希望固定内置（例如复用作者自己 Premium 账号建的 `client_id`）。
+- **已核实限制（含 2026-12-08 Spotify 开发者新政）**：
+  - Spotify 于 2026-12-08 将原 Development Mode 改名为 **Personal**、原 Extended Quota 改名为 **Business**。
+  - **Personal 档位仍不能公开给任意其他 Premium 用户复用**：需要手动在 `User Management` 加白名单（Owner + 最多 5 位测试用户），未加白名单用户调 `/me` 会被拒。
+  - **Business 档位已取消旧的 25 万 MAU 门槛**，面向全部 Spotify 用户开放，但要求企业主体 + KYB 验证 + 集成审批；并且 Spotify 政策禁止协助永久保存/下载音频，当前本地 helper 解密输出 MP3/FLAC 给下载管理器的形态无法通过 Business 审核。
+  - **12 月歌单规则更新**：有权访问的用户创建公开歌单在 Personal/Business 下均可读取条目，Spotify 官方编辑歌单在 Personal 下返回 404（后续可把 `index.js` 对 items 403 的硬编码提示调整为按实际状态区分）。
+- **结论与方向**：
+  - 复用 `go-librespot` 内置一方客户端 ID（`65b708073fc0480ea92a077233ca87bd`）做公开版 Web API 默认客户端存在 429 / AP-Login5 故障记录与条款风险，不建议作为公开版默认方案。
+  - 个人/小圈子继续使用当前形态时保留用户自带 Personal `client_id`；若未来做面向公众免填 `client_id` 的公开版，需以企业主体申请 Business App 并改走合乎政策的播放方式（去下载，如 Connect / Web Playback SDK）。
+
+### 9.3 体验问题：AI 歌词翻译的模型选择配置过于原始（已实现）
+
+- **诉求**：当前 `aiModel` 只是纯文本输入框，体验过于原始；期望能拉取可用模型列表，并改善模型信息的匹配与展示，同时妥善处理中转/自定义模型 ID 与 `models.dev` 不匹配的问题。
+- **落地实现（宿主 `mygo-music` + 插件 `mygo-music-spotify`）**：
+  1. 宿主扩展 `music.Setting` 支持 `type: "combobox"`、`SettingOption.Detail` 和可选接口 `music.OptionLoader`（对接插件导出 `settingOptions({ key })`），旧版宿主平滑回退为文本框；设置界面支持手输自定义模型 ID、下拉浏览/关键词过滤/刷新、错误行内提示及同源其他设置保存后自动失效缓存。
+  2. 插件在 `index.js` 导出 `settingOptions({ key })`，请求 `{aiBaseUrl}/models` 保留真实模型 ID，并结合 `models.dev/api.json`（24 小时缓存）做精确/去前缀/归一化宽松匹配；拆分模型固有规格（名称、上下文/输出上限）与 provider 专属价格，自定义中转域名多 provider 并列时保留共识规格而不误报单家定价，目录失败或私有模型正常降级。
