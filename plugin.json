@@ -12,13 +12,19 @@
     {
       "key": "clientId",
       "label": "Client ID",
-      "help": "Create an app in Spotify's developer dashboard with the redirect URI http://127.0.0.1:43110/callback and Web API ticked, then paste its Client ID here.",
+      "help": "Optional. Leave blank for Spotify Web Player. To use the official Web API, create a Spotify app with the redirect URI http://127.0.0.1:43110/callback and paste its Client ID.",
       "link": "https://developer.spotify.com/dashboard"
+    },
+    {
+      "key": "spDc",
+      "label": "Spotify Web Player cookie",
+      "help": "Optional. On Linux or when skipping the embedded sign-in window, paste your sp_dc cookie from open.spotify.com, then sign in.",
+      "type": "password"
     },
     {
       "key": "aiTranslate",
       "label": "Translate lyrics with AI",
-      "help": "When LRCLIB has no synced lyrics in your language, send the original lyrics to the AI service below for translation. Off by default.",
+      "help": "When no human translation is available for your language, send the original lyrics to the AI service below for translation. Off by default.",
       "type": "boolean"
     },
     {

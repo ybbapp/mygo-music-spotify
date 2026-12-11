@@ -10,21 +10,17 @@
 
 ## 设置
 
-1. 用 Premium 账号登录 [Spotify 开发者后台](https://developer.spotify.com/dashboard)，点 **Create app**。名称和描述随便填，添加下面这个 Redirect URI，勾选 **Web API**，同意条款后保存：
+1. 从 [ybbapp/mygo-music-spotify](https://github.com/ybbapp/mygo-music-spotify) 安装对应平台的 release。MyGo Music 询问时，允许插件启动程序。
+2. 将 **Client ID** 留空即可使用默认的 **Spotify Web Player** 模式。公开曲库可以直接浏览。点 **登录**，在内嵌窗口登录 Spotify 后即可使用个人曲库或播放音乐。
+3. Linux 用户或想跳过内嵌窗口的用户，可以把 `open.spotify.com` 的 `sp_dc` 填入 **Spotify Web Player cookie**，然后点 **登录**。可以粘贴纯值，也可以粘贴包含 `sp_dc` 的 Cookie 请求头。
+4. 播放一首歌。如果 Spotify 要求单独授权音频，按提示打开配对页面并批准。Go 助手会保存这个音频登录，供下次使用。
 
-   ```
-   http://127.0.0.1:43110/callback
-   ```
+### 可选的官方 Web API 模式
 
-2. 从 [ybbapp/mygo-music-spotify](https://github.com/ybbapp/mygo-music-spotify) 安装对应平台的 release。平台 zip 里已经包含 Go 助手。MyGo Music 询问时，允许插件启动程序。
+1. 用 Premium 账号在 [Spotify 开发者后台](https://developer.spotify.com/dashboard) 创建应用，开启 **Web API**，并添加 Redirect URI `http://127.0.0.1:43110/callback`。
+2. 把应用的 **Client ID** 填入插件设置，点 **登录**，在浏览器里批准授权。Spotify 的 Personal 等级限制可通过开发者应用登录的账号。在应用页面的 **User Management** 中管理这些账号。
 
-3. 在开发者后台的 App 页面复制 **Client ID**，粘贴到 MyGo Music 的插件设置里，点 **登录**，然后在浏览器里批准授权。
-
-   如果之前装过旧版插件，请先退出再重新登录一次：新的登录会同时申请 Spotify 的 `streaming` 权限，这样助手可以尽量复用 Web 登录。
-
-4. 播放一首歌。插件会启动 Go 助手。如果 Spotify 要求单独授权音频，按提示打开一次配对页面并批准。之后助手会保存并复用这个音频登录。
-
-只有创建这个 App 的账号，以及被加进 App 的账号能登录。Spotify 的 Development Mode 最多允许 5 个账号。要加人，在后台打开这个 App，进入 **User Management**，填入对方账号的名字和邮箱。
+修改 **Client ID** 或 **Spotify Web Player cookie** 会退出当前会话。清空 **Client ID** 即可切回 Web Player 模式。
 
 ## 与原版 v0.2.0 的区别
 
@@ -41,7 +37,7 @@
 
 ## 工作方式
 
-- `index.js` 是 MyGo Music 插件入口，保留 Web API 登录、曲库浏览、歌单、播客和歌词能力。
+- `index.js` 是 MyGo Music 插件入口，管理 Web Player 和 Web API 两种会话、曲库浏览和歌词查询。
 - `helper/` 是 Go 二进制，复用 `go-librespot` 的 Spotify 登录、音频密钥、CDN 下载和 AES 解密。
 - 助手只在回环地址上提供 `GET /stream?uri=spotify:track:...&quality=high`。
 - `high` 从 Spotify 320k Ogg 源转成 MP3 320。
@@ -68,36 +64,16 @@
 
 ## 支持的功能
 
-- 首页：最近播放、常听歌曲、常听艺人、收藏的专辑
-- 搜索歌曲、专辑、艺人、歌单和播客
-- 专辑、艺人、歌单、喜欢的歌曲、收藏的专辑和播客
-- 喜欢歌曲，收藏专辑、歌单和播客
-- 新建、重命名、删除歌单，添加、移除、调整歌单里的歌曲顺序
-- 通过 MyGo Music 播放、暂停、拖动进度、上一首/下一首、队列、音量和可视化
-- 从同一条流下载歌曲和歌单
-- 来自 [LRCLIB](https://lrclib.net) 的滚动歌词（有收录时），可显示第二语言译文
+- **Web Player** 支持公开专辑、艺人和歌单，包括 Spotify 官方编辑歌单。登录后可查看账号可用的 Daily Mix、Discover Weekly 等个性化推荐，也可喜欢歌曲、收藏专辑和歌单、关注艺人。
+- **官方 Web API** 支持播客和歌单编辑。首页包含最近播放、常听歌曲、常听艺人和收藏的专辑。Spotify 会限制部分歌单的歌曲读取，遇到此类限制时，插件会显示可用的歌单信息和原因。 [Spotify 歌单规则](https://developer.spotify.com/personal/documentation/web-api/concepts/playlists)
+- 两种模式均使用插件自带的 Go 助手播放和下载 MP3 或 FLAC。
 
-## 歌词翻译
+## 同步歌词与翻译
 
-LRCLIB 经常只有歌曲原语言的歌词。在插件设置中打开 **Translate lyrics with AI**，每行原文下方就会显示译文：
+Web Player 已登录时优先尝试 Spotify 的同步歌词。两种模式都可回退到 [LRCLIB](https://lrclib.net) 查找原文。如果应用语言是中文，且原文主要使用其他语言，插件会依次检查译文缓存、搜索 LRCLIB 的中文同步歌词，再按歌名、艺人和时长匹配网易云音乐的人工翻译。
 
-1. 如果 LRCLIB 已有当前语言（例如中文）的同步歌词，直接用作译文。
-2. 否则，如果原文不是当前语言，插件会把原文交给配置的 AI 服务翻译。
-3. AI 失败或超时只显示原文，不影响播放和下载。
+打开 **Translate lyrics with AI** 后，AI 会作为最后的回退来源。填写兼容 OpenAI 的 **Responses API** 地址（默认 `https://api.openai.com/v1`）、API Key 和模型 ID。可手动填模型 ID，也可以从服务返回的列表里选。每次最多翻译 100 行，译文会缓存。歌词来源失败或超时，播放和下载仍可继续。
 
-AI 设置包括兼容 OpenAI 的 **Responses API** 地址（默认 `https://api.openai.com/v1`）、API Key 和模型名。插件会向 `{baseUrl}/responses` 发送 `POST`，带 `Authorization: Bearer {apiKey}`，每次最多翻译 100 行歌词。整首译文会缓存，避免重复调用和重复收费。
-
-这个模式没有 Spotify Connect 设备菜单：声音直接由 MyGo Music 播放。
-
-## Spotify 不允许的功能
-
-Spotify 给 Development Mode 应用开放的 Web API 比它自家 App 少：
-
-- 不是你创建、也不是你参与协作的歌单（包括 Spotify 官方歌单）会出现在侧边栏，但打不开。
-- 没有编辑推荐、排行榜、新歌速递、推荐和电台。
-- 拿不到艺人的热门歌曲。艺人页显示的是搜索这个艺人名字时排在前面的歌。
-- 不能关注艺人。
-- 搜索每页只返回 10 条结果。
 
 ## 常见问题
 
@@ -111,14 +87,14 @@ Spotify 给 Development Mode 应用开放的 Web API 比它自家 App 少：
 
 **Playing through Spotify needs Premium**：登录的账号是 Spotify Free。
 
-**Spotify is limiting requests: try again in a moment**：Development Mode 有请求频率限制。等一会儿再试。
+**Spotify is limiting requests: try again in a moment**：Spotify 的 Personal 等级有请求频率限制。等一会儿再试。
 
 **需要代理才能访问 Spotify 时，什么都加载不出来**：MyGo Music 和助手直接连接 Spotify，不走系统代理设置。打开代理软件的 TUN 模式（有的叫增强模式）。
 
-**没有显示译文**：确认已打开 **Translate lyrics with AI**，并填好地址、API Key 和模型。即使 AI 失败也只会丢掉译文，原文歌词照常显示。
+**没有显示译文**：如果想使用 AI 回退，请确认已打开 **Translate lyrics with AI**，并填好地址、API Key 和模型。有同步原文时，插件仍会显示原文。
 
 ## 隐私
 
-你的 Spotify Web API token 以明文保存在本机的插件数据里，只发给 Spotify。助手自己的音频会话保存在同一数据目录下的 `spotify-audio/` 里；退出登录会清除它，删除这个目录也会忘记音频登录。要在 Spotify 那边撤销授权，到 Spotify 账号的 **Manage apps** 页面移除这个 App。
+Web Player 会话 cookie 和 Web API token 保存在本机插件数据中，只发给 Spotify。手动填入的 cookie 也会保留在插件设置中，直到你清空它。助手自己的音频登录保存在插件数据目录的 `spotify-audio/` 下。要在 Spotify 撤销开发者应用的访问权限，到 Spotify 账号的 **Manage apps** 页面移除该应用。
 
-每首歌的标题、艺人、专辑和时长会发给 LRCLIB 来查歌词。打开 AI 翻译后，歌词原文还会发给你配置的 AI 地址；如果那是第三方服务，请自行确认其隐私政策。关闭 AI 翻译时不会发送。
+查歌词时会把歌曲信息发给 LRCLIB。查询中文译文时会把歌名和艺人发给网易云音乐。开启 AI 翻译后，只有回退到 AI 时才会把歌词原文发给你配置的服务。

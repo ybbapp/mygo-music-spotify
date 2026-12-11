@@ -10,21 +10,17 @@ The plugin uses MyGo Music's own player. A small Go helper bundled with the plug
 
 ## Set up
 
-1. Sign in to the [Spotify developer dashboard](https://developer.spotify.com/dashboard) with a Premium account and click **Create app**. Give it any name and description, add this redirect URI, tick **Web API**, agree to the terms and save:
+1. Install the release zip for your platform from [ybbapp/mygo-music-spotify](https://github.com/ybbapp/mygo-music-spotify). Allow the plugin to start programs when MyGo Music asks.
+2. Leave **Client ID** blank for the default **Spotify Web Player** mode. You can browse the public catalog right away. Click **Sign In** to open Spotify's login window and use your library or play music.
+3. On Linux, or if you'd like to skip the embedded login window, copy your `sp_dc` cookie from `open.spotify.com` into **Spotify Web Player cookie**, then click **Sign In**. You can paste the cookie's value or a cookie header containing `sp_dc`.
+4. Play a song. If Spotify asks for separate audio access, follow the pairing prompt and approve it once. The Go helper stores the audio login for later use.
 
-   ```
-   http://127.0.0.1:43110/callback
-   ```
+### Optional official Web API mode
 
-2. Install a release from [ybbapp/mygo-music-spotify](https://github.com/ybbapp/mygo-music-spotify). The platform zip contains the Go helper for that platform. When MyGo Music asks, allow the plugin to start programs.
+1. Create an app in the [Spotify developer dashboard](https://developer.spotify.com/dashboard) with a Premium account. Enable **Web API** and add the exact redirect URI `http://127.0.0.1:43110/callback`.
+2. Paste the app's **Client ID** in the plugin settings, click **Sign In**, and approve access in your browser. Spotify's Personal tier limits who can sign in through your developer app. Manage those accounts in the app's **User Management** page.
 
-3. Copy the **Client ID** from the app's page in the dashboard, paste it in the plugin's settings, then click **Sign In** and approve access in your browser.
-
-   If you used an older version of this plugin, sign out and in once: the new login also asks for Spotify's `streaming` scope, which lets the helper reuse the Web login when possible.
-
-4. Play something. The plugin starts its Go helper. If Spotify asks for audio access separately, approve the pairing page once. The helper then keeps that login and reuses it.
-
-Only the account that made the app, and the accounts added to it, can sign in. Spotify's Development Mode lets in five at most. To add one, open the app in the dashboard, go to **User Management**, and enter the account's name and email.
+Changing **Client ID** or **Spotify Web Player cookie** signs out the current session. Clear **Client ID** to switch back to Web Player.
 
 ## Differences from the original v0.2.0
 
@@ -41,7 +37,7 @@ Only the account that made the app, and the accounts added to it, can sign in. S
 
 ## How it works
 
-- `index.js` is the MyGo Music plugin entry. It keeps the Web API session, library browsing, playlists, podcasts and lyrics.
+- `index.js` is the MyGo Music plugin entry. It manages the Web Player and Web API sessions, browses the catalog and fetches lyrics.
 - `helper/` is a Go binary. It reuses `go-librespot` for Spotify login, audio keys, CDN reads and AES decryption.
 - The helper serves `GET /stream?uri=spotify:track:...&quality=high` on loopback only.
 - `high` serves MP3 320, transcoded from Spotify's 320 kbps Ogg source.
@@ -68,36 +64,16 @@ Building needs Go 1.27 or newer. The helper is pure Go; it does not need libogg,
 
 ## What works
 
-- Home, made of recently played songs, top tracks, top artists and saved albums
-- Search for songs, albums, artists, playlists and podcasts
-- Albums, artists, playlists, liked songs, saved albums and podcasts
-- Liking songs, saving albums, playlists and podcasts
-- Creating, renaming and deleting playlists, and adding, removing and reordering their songs
-- Play, pause, seek, previous/next, queue, volume and visualizers through MyGo Music
-- Downloading songs and playlists from the same stream
-- Timed lyrics from [LRCLIB](https://lrclib.net), when it has them, with an optional second language
+- **Web Player** opens public albums, artists and playlists, including Spotify editorial playlists. Sign in for personalized Home sections, such as Daily Mix and Discover Weekly when available, and to manage likes, saved albums and playlists, or followed artists.
+- **Official Web API** adds podcasts and playlist editing. Its Home uses listening history, top tracks, top artists and saved albums. Spotify controls which playlist items this mode can read. The plugin shows the available playlist details when Spotify withholds the items. [Spotify's playlist rules](https://developer.spotify.com/personal/documentation/web-api/concepts/playlists)
+- Both modes share MyGo Music playback and MP3 or FLAC downloads through the bundled Go helper.
 
-## Translated lyrics
+## Synced and translated lyrics
 
-LRCLIB often only has lyrics in the song's own language. Turn on **Translate lyrics with AI** in the plugin's settings to show a second line under each original line:
+When signed in to Web Player, the plugin tries Spotify's synced lyrics first. Both modes can fall back to [LRCLIB](https://lrclib.net) for the original. For a Chinese app language and a song whose lyrics are primarily in another language, the plugin checks its translation cache, searches LRCLIB for synced Chinese lyrics, then looks for a human translation from NetEase Cloud Music using the song title, artist and duration.
 
-1. If LRCLIB has synced lyrics already in the listener's language, those are shown as the translation.
-2. Otherwise, if the original is not in the listener's language, the plugin asks the configured AI service to translate it.
-3. If the AI service fails or takes too long, only the original lyrics are shown; playback and downloads are never affected.
+Enable **Translate lyrics with AI** if you want AI as the final fallback. It uses an OpenAI-compatible **Responses API** base URL (`https://api.openai.com/v1` by default), an API key and a model ID. You can type a model ID or choose one from the service's model list. The plugin sends up to 100 lines per request and caches translations. If a source fails or times out, playback and downloads continue.
 
-The AI settings are an OpenAI-compatible **Responses API** base URL (`https://api.openai.com/v1` by default), an API key, and a model name. The plugin sends `POST {baseUrl}/responses` with `Authorization: Bearer {apiKey}` and batches at most 100 lyric lines per request. A whole translated song is cached, so it is not paid for twice.
-
-There is no Spotify Connect device menu in this mode: playback happens in MyGo Music itself.
-
-## What Spotify doesn't let it do
-
-Spotify's Web API gives apps in Development Mode less than its own apps have:
-
-- Playlists you don't own or collaborate on, Spotify's own included, show in the sidebar but can't be opened.
-- There are no editorial shelves, charts, new releases, recommendations or radio.
-- An artist's top tracks aren't available. The artist page shows what a search for their name ranks first.
-- Following artists isn't available.
-- Search returns 10 results a page.
 
 ## When something goes wrong
 
@@ -111,14 +87,14 @@ Spotify's Web API gives apps in Development Mode less than its own apps have:
 
 **Playing through Spotify needs Premium**: the account you signed in with is on Spotify Free.
 
-**Spotify is limiting requests: try again in a moment**: Spotify limits how often a Development Mode app asks. Wait, then try again.
+**Spotify is limiting requests: try again in a moment**: Spotify limits how often a Personal-tier app can make requests. Wait, then try again.
 
 **Nothing loads, where Spotify needs a proxy**: MyGo Music and its helper connect to Spotify directly. Turn on your proxy's TUN mode, sometimes called enhanced mode.
 
-**No translated lyrics appear**: check that **Translate lyrics with AI** is on, and that the base URL, key and model are filled in. A failed AI request only drops the translation, so the original lyrics still show.
+**No translated lyrics appear**: for the AI fallback, check **Translate lyrics with AI**, the base URL, API key and model. The plugin can show the original whenever it finds synced lyrics.
 
 ## Privacy
 
-Your Spotify Web API tokens are kept unencrypted in the plugin's data on this machine and are sent only to Spotify. The helper stores its own audio session under `spotify-audio/` in that same data directory. Signing out clears it; deleting `spotify-audio/` also forgets it. To revoke access on Spotify's side, remove the app on your Spotify account's **Manage apps** page.
+The Web Player session cookie and the Web API tokens are stored locally in plugin data and sent only to Spotify. A manually entered cookie also stays in plugin settings until you clear it. The helper stores its audio login in the plugin's `spotify-audio/` data folder. To revoke a developer app's access on Spotify, remove it from **Manage apps** in your Spotify account.
 
-Each song's title, artist, album and length go to LRCLIB to find its lyrics. With AI translation on, the original lyric lines also go to the AI base URL you configured, which may be a third-party service; they are not sent anywhere when it is off.
+LRCLIB receives track details to find lyrics. NetEase Cloud Music receives the title and artist for Chinese translation lookups. If you enable AI translation, the configured AI service receives the original lyric lines when the plugin reaches that fallback.

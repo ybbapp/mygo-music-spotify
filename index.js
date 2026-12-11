@@ -27,23 +27,28 @@ function fail(code, message) {
 // Sign-in: Authorization Code with PKCE, so no client secret is needed.
 
 function clientId() {
-  const id = (host.setting("clientId") || "").trim();
-  if (!id) throw fail("setup", "Paste the Client ID of your Spotify app in the plugin's settings");
-  return id;
+  return (host.setting("clientId") || "").trim();
 }
 
+const webMode = () => !clientId();
 const session = () => host.storage.get("session");
+const sessionEnded = "Your Spotify session has ended: sign in again";
+let authGeneration = 0;
 
 function endSession() {
   host.storage.remove("session");
   host.storage.remove("me");
 }
 
-async function tokenRequest(params) {
+function checkAuth(generation) {
+  if (generation !== authGeneration) throw fail("signIn", sessionEnded);
+}
+
+async function tokenRequest(params, id = clientId()) {
   const res = await fetch(`${accounts}/api/token`, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({ client_id: clientId(), ...params }).toString(),
+    body: new URLSearchParams({ client_id: id, ...params }).toString(),
   });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -69,16 +74,22 @@ function keep(tokens, previous = {}) {
 // them all: Spotify may rotate the refresh token and turn the old one down.
 let refreshing = null;
 function refresh(s) {
-  refreshing ||= tokenRequest({ grant_type: "refresh_token", refresh_token: s.refresh })
-    .then(
-      (tokens) => keep(tokens, s),
-      (e) => {
-        if (e.oauth !== "invalid_grant") throw e;
-        endSession();
-        throw fail("signIn", "Your Spotify session has ended: sign in again");
-      },
-    )
-    .finally(() => (refreshing = null));
+  if (refreshing) return refreshing;
+  const generation = authGeneration;
+  const request = tokenRequest({ grant_type: "refresh_token", refresh_token: s.refresh })
+    .then((tokens) => {
+      checkAuth(generation);
+      return keep(tokens, s);
+    }, (e) => {
+      checkAuth(generation);
+      if (e.oauth !== "invalid_grant") throw e;
+      endSession();
+      throw fail("signIn", sessionEnded);
+    })
+    .finally(() => {
+      if (refreshing === request) refreshing = null;
+    });
+  refreshing = request;
   return refreshing;
 }
 
@@ -151,6 +162,20 @@ function base64url(bytes) {
 }
 
 export async function signIn() {
+  if (webMode()) await signInWeb();
+  else await signInAPI();
+  const who = await account();
+  // Get the audio pairing page ready without making Spotify sign-in depend on it.
+  try {
+    let status = await startHelper();
+    if (!status.ready && ["error", "signed_out"].includes(status.auth?.state)) status = await restartAudio();
+    if (!status.ready && status.auth?.state === "login_required") promptAudioAuth(status.auth);
+  } catch {}
+  return who;
+}
+
+async function signInAPI() {
+  const generation = authGeneration;
   const id = clientId();
   const verifier = randomString(64);
   const state = randomString(16);
@@ -178,20 +203,17 @@ export async function signIn() {
   if (answer.error) {
     throw new Error(answer.error === "access_denied" ? "Spotify sign-in was cancelled" : `Spotify: ${answer.error}`);
   }
-  keep(await tokenRequest({ grant_type: "authorization_code", code: answer.code, redirect_uri: redirectURI, code_verifier: verifier }));
-  // Start the local audio sign-in now, so the browser pairing page is ready
-  // when the listener first plays. It must not make Web API sign-in fail.
-  const who = await account();
-  try {
-    let status = await startHelper();
-    if (!status.ready && ["error", "signed_out"].includes(status.auth?.state)) status = await restartAudio();
-    if (!status.ready && status.auth?.state === "login_required") promptAudioAuth(status.auth);
-  } catch {}
-  return who;
+  checkAuth(generation);
+  const tokens = await tokenRequest({ grant_type: "authorization_code", code: answer.code, redirect_uri: redirectURI, code_verifier: verifier }, id);
+  checkAuth(generation);
+  keep(tokens);
 }
 
 export async function signOut() {
+  authGeneration++;
+  refreshing = null;
   endSession();
+  endWebSession();
   host.storage.remove("device");
   try {
     await Promise.race([
@@ -209,15 +231,18 @@ export async function signOut() {
 }
 
 export async function setSetting({ key }) {
-  if (key === "clientId") await signOut();
+  if (key === "clientId" || key === "spDc") await signOut();
 }
 
 export async function account() {
+  if (webMode()) return webAccount();
   if (!session()) return null;
+  const generation = authGeneration;
   let me;
   try {
     me = await call("GET", "/me");
   } catch (e) {
+    checkAuth(generation);
     if (e.status !== 403) throw e;
     endSession();
     throw fail(
@@ -225,8 +250,226 @@ export async function account() {
       "Spotify won't let this account in: add it under User Management in your app's dashboard, and check the app's owner has Premium",
     );
   }
+  checkAuth(generation);
   host.storage.set("me", me.id);
   return { id: me.id, name: me.display_name || me.id, imageUrl: imageOf(me.images) };
+}
+
+// Web Player auth is independent of the PKCE session. Anonymous tokens stay in memory.
+const webOrigin = "https://open.spotify.com";
+const webUA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const webSessionKey = "web:sp_dc";
+const webMeKey = "web:me";
+const webFallback = {
+  v: 61,
+  s: "GM3TMMJTGYZTQNZVGM4DINJZHA4TGOBYGMZTCMRTGEYDSMJRHE4TEOBUG4YTCMRUGQ4DQOJUGQYTAMRRGA2TCMJSHE3TCMBY",
+};
+const webKeyURL = "https://gist.githubusercontent.com/raw/22ed9c6ba463899e933427f7de1f0eef/nuances.json";
+const webSession = () => host.storage.get(webSessionKey);
+let webToken;
+let webRefreshing;
+let webKeyCache;
+let webKeyLoading;
+
+function endWebSession() {
+  host.storage.remove(webSessionKey);
+  host.storage.remove(webMeKey);
+  webToken = undefined;
+  webRefreshing = undefined;
+}
+
+function extractSpDc(value) {
+  const text = String(value || "").trim().replace(/^cookie:\s*/i, "");
+  const pair = text.match(/(?:^|;\s*)sp_dc=([^;]+)/i);
+  const cookie = (pair ? pair[1] : text).trim();
+  return /^[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]+=*$/.test(cookie) ? cookie : "";
+}
+
+function base32(input) {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  const bytes = [];
+  let bits = 0;
+  let value = 0;
+  for (const ch of input.toUpperCase().replace(/=+$/, "")) {
+    const digit = alphabet.indexOf(ch);
+    if (digit < 0) throw new Error("Invalid Base32 digit");
+    value = (value << 5) | digit;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((value >>> bits) & 255);
+    }
+  }
+  return bytes;
+}
+
+function sha1(input) {
+  const bytes = [...input, 0x80];
+  while (bytes.length % 64 !== 56) bytes.push(0);
+  const bits = input.length * 8;
+  for (let i = 7; i >= 0; i--) bytes.push(Math.floor(bits / 256 ** i) & 255);
+
+  const h = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+  const words = new Array(80);
+  const rol = (x, n) => (x << n) | (x >>> (32 - n));
+  for (let start = 0; start < bytes.length; start += 64) {
+    for (let i = 0; i < 16; i++) {
+      const at = start + i * 4;
+      words[i] = (bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3];
+    }
+    for (let i = 16; i < 80; i++) words[i] = rol(words[i - 3] ^ words[i - 8] ^ words[i - 14] ^ words[i - 16], 1);
+
+    let [a, b, c, d, e] = h;
+    for (let i = 0; i < 80; i++) {
+      let f, k;
+      if (i < 20) {
+        f = (b & c) | (~b & d);
+        k = 0x5a827999;
+      } else if (i < 40) {
+        f = b ^ c ^ d;
+        k = 0x6ed9eba1;
+      } else if (i < 60) {
+        f = (b & c) | (b & d) | (c & d);
+        k = 0x8f1bbcdc;
+      } else {
+        f = b ^ c ^ d;
+        k = 0xca62c1d6;
+      }
+      const next = (rol(a, 5) + f + e + k + words[i]) | 0;
+      e = d;
+      d = c;
+      c = rol(b, 30);
+      b = a;
+      a = next;
+    }
+    [a, b, c, d, e].forEach((v, i) => (h[i] = (h[i] + v) | 0));
+  }
+  return h.flatMap((v) => [v >>> 24, (v >>> 16) & 255, (v >>> 8) & 255, v & 255]);
+}
+
+// RFC 6238 uses the RFC 4226 truncation of HMAC-SHA1 over an eight-byte counter.
+function totp(secret, seconds, digits = 6) {
+  const counter = Math.floor(seconds / 30);
+  const message = [];
+  for (let i = 7; i >= 0; i--) message.push(Math.floor(counter / 256 ** i) & 255);
+  let key = base32(secret);
+  if (key.length > 64) key = sha1(key);
+  while (key.length < 64) key.push(0);
+  const inner = sha1([...key.map((byte) => byte ^ 0x36), ...message]);
+  const hash = sha1([...key.map((byte) => byte ^ 0x5c), ...inner]);
+  const i = hash[19] & 15;
+  const code = ((hash[i] & 127) << 24) | (hash[i + 1] << 16) | (hash[i + 2] << 8) | hash[i + 3];
+  return String(code % (10 ** digits)).padStart(digits, "0");
+}
+
+function webTotpKey() {
+  if (webKeyCache?.until > Date.now()) return Promise.resolve(webKeyCache.key);
+  if (webKeyLoading) return webKeyLoading;
+  webKeyLoading = (async () => {
+    let key;
+    try {
+      const records = await timedJSON(webKeyURL, {}, 1800);
+      for (const entry of Array.isArray(records) ? records : []) {
+        if (!Number.isSafeInteger(entry?.v) || entry.v < webFallback.v || (key && entry.v <= key.v)) continue;
+        if (typeof entry.s === "string" && /^[A-Z2-7]{16,256}={0,6}$/i.test(entry.s)) key = entry;
+      }
+    } catch {}
+    webKeyCache = { key: key || webFallback, until: Date.now() + (key ? 3600000 : 300000) };
+    return webKeyCache.key;
+  })().finally(() => (webKeyLoading = undefined));
+  return webKeyLoading;
+}
+
+async function webServerTime() {
+  try {
+    const data = await timedJSON(`${webOrigin}/api/server-time`, { headers: { "user-agent": webUA } }, 1800);
+    const seconds = Number(data.serverTime);
+    if (Number.isFinite(seconds) && seconds > 0) return seconds - Date.now() / 1000;
+  } catch {}
+  return 0;
+}
+
+async function requestWebToken(cookie) {
+  const [key, clockOffset] = await Promise.all([webTotpKey(), webServerTime()]);
+  const headers = { "user-agent": webUA, accept: "application/json" };
+  if (cookie) headers.cookie = `sp_dc=${cookie}`;
+  let data;
+  for (const candidate of key.s === webFallback.s && key.v === webFallback.v ? [key] : [key, webFallback]) {
+    const now = Date.now() / 1000;
+    const query = new URLSearchParams({
+      reason: "transport",
+      productType: "web-player",
+      totp: totp(candidate.s, now),
+      totpServer: totp(candidate.s, now + clockOffset),
+      totpVer: String(candidate.v),
+    });
+    try {
+      data = await timedJSON(`${webOrigin}/api/token?${query}`, { headers }, 6000);
+      if (data?.accessToken || (cookie && data?.isAnonymous === true)) break;
+    } catch {}
+  }
+  if (cookie && data?.isAnonymous === true) throw fail("signIn", sessionEnded);
+  if (!data?.accessToken) {
+    throw fail("unavailable", "Spotify Web Player could not get a token. You can enter a Client ID in plugin settings to use the official Spotify Web API.");
+  }
+  return { cookie, access: data.accessToken, expiresAt: Number(data.accessTokenExpirationTimestampMs) || Date.now() + 60000 };
+}
+
+async function signInWeb() {
+  const generation = authGeneration;
+  const manual = (host.setting("spDc") || "").trim();
+  let cookie = extractSpDc(manual);
+  if (manual && !cookie) throw fail("signIn", "Paste the sp_dc value or the sp_dc cookie in plugin settings");
+  if (!manual) {
+    let result;
+    try {
+      result = await host.webSignIn({
+        url: `${accounts}/en/login?continue=https%3A%2F%2Fopen.spotify.com%2F`,
+        cookiesOf: webOrigin,
+        until: ["sp_dc"],
+        userAgent: webUA,
+      });
+    } catch {
+      throw fail("signIn", "Spotify Web Player sign-in did not finish. You can paste the sp_dc cookie in plugin settings.");
+    }
+    cookie = extractSpDc(result?.cookie);
+    if (!cookie) throw fail("signIn", "Spotify Web Player did not return an sp_dc cookie");
+  }
+  checkAuth(generation);
+  try {
+    const token = await requestWebToken(cookie);
+    checkAuth(generation);
+    endWebSession();
+    host.storage.set(webSessionKey, cookie);
+    webToken = token;
+  } catch (e) {
+    checkAuth(generation);
+    if (e.code === "signIn") endWebSession();
+    throw e;
+  }
+}
+
+function webAccessToken(stale) {
+  const cookie = webSession() || "";
+  if (webToken?.cookie === cookie && webToken.access !== stale && webToken.expiresAt > Date.now() + 15000) {
+    return Promise.resolve(webToken.access);
+  }
+  if (webRefreshing?.cookie === cookie) return webRefreshing.request;
+  const generation = authGeneration;
+  const request = requestWebToken(cookie).then((token) => {
+    checkAuth(generation);
+    if (cookie !== (webSession() || "")) throw fail("signIn", sessionEnded);
+    webToken = token;
+    return token.access;
+  }, (e) => {
+    checkAuth(generation);
+    if (cookie && e.code === "signIn" && cookie === webSession()) endWebSession();
+    throw e;
+  }).finally(() => {
+    if (webRefreshing?.request === request) webRefreshing = undefined;
+  });
+  webRefreshing = { cookie, request };
+  return request;
 }
 
 // Requests.
@@ -251,6 +494,7 @@ function apiError(res, data, path) {
 }
 
 async function call(method, path, { query, body } = {}) {
+  const generation = authGeneration;
   const url = new URL(path.startsWith("https://") ? path : api + path);
   for (const [k, v] of Object.entries(query || {})) {
     if (v !== undefined) url.searchParams.set(k, String(v));
@@ -260,6 +504,7 @@ async function call(method, path, { query, body } = {}) {
     const headers = { authorization: `Bearer ${await accessToken(attempt > 0)}` };
     if (body) headers["content-type"] = "application/json";
     res = await fetch(url.href, { method, headers, body: body ? JSON.stringify(body) : undefined });
+    checkAuth(generation);
     if (res.status !== 401) break;
   }
   if (res.status === 401) {
@@ -344,7 +589,7 @@ function episodeOf(e, show = e?.show || {}) {
 
 function playlistOf(p) {
   if (!p) return null;
-  const mine = p.owner?.id === host.storage.get("me") || p.collaborative;
+  const mine = (p.owner?.id && p.owner.id === host.storage.get("me")) || p.collaborative;
   return {
     id: p.id,
     name: p.name,
@@ -361,6 +606,331 @@ const showOf = (s) =>
 
 const unique = (tracks) => [...new Map(tracks.map((t) => [t.id, t])).values()];
 
+// Persisted query IDs from Spotify's public Web Player, verified against its
+// anonymous catalog where the operation is available without an account.
+const webHashes = {
+  profileAttributes: "08ffb4730af3746e04a8301396f20875dbbce10c75243803091a9274eacc8ac0",
+  home: "b15801631eddd11480e2ffff75f2e7e68678c3f2fa4e9893829ee6b7dff1ff0b",
+  searchTracks: "b02683192a98dde7966b5e6655a79eeb62713eab703eda9902c932818dd52751",
+  searchAlbums: "202cb3305e31e5a0767ba7925f28bd728cf8f8b0217e6da43909056071cd70e9",
+  searchArtists: "7bf95d754fdbe32c8b161fbbe54d1ae50974900df4dce4c8f1afcbcad153224d",
+  searchPlaylists: "d520014e748f9ea44f7707d8df1819867ac1205e8b7f3e28f22fe5fc858921b1",
+  getAlbum: "0b6ce3511e1b02e4a40fa95440f992acbe85080eb308af9194322d708fc1914f",
+  queryAlbumTracks: "0b6ce3511e1b02e4a40fa95440f992acbe85080eb308af9194322d708fc1914f",
+  queryArtistOverview: "eafb1620d783ece118e72fbfede2b0064483e029d3c1aafafa1c2de0e25a89e7",
+  fetchPlaylist: "9d10e82a075b6d371a5a8161fc8b1b802ca55971d52bb79d127a0251a432c57e",
+  fetchPlaylistContents: "9d10e82a075b6d371a5a8161fc8b1b802ca55971d52bb79d127a0251a432c57e",
+  libraryV3: "83c39c86ce0bd2f045ba068154ef1bf7a75483951fa1c7f1bf28a77b9540f38c",
+  fetchLibraryTracks: "087278b20b743578a6262c2b0b4bcd20d879c503cc359a2285baf083ef944240",
+  isCurated: "e4ed1f91a2cc5415befedb85acf8671dc1a4bf3ca1a5b945a6386101a22e28a6",
+  addToLibrary: "896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148",
+  removeFromLibrary: "896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148",
+  getTrack: "e7b1bf4e95cb3d733d48b442f93006e9712fd504e8b88d7a82e6e3bac9306a6b",
+};
+const pathfinder = "https://api-partner.spotify.com/pathfinder/v2/query";
+const spclient = "https://spclient.wg.spotify.com";
+
+function requireWebSession() {
+  if (!webSession()) throw fail("signIn");
+}
+
+async function webRequest(url, options = {}) {
+  const generation = authGeneration;
+  const cookie = webSession();
+  let access;
+  let res;
+  for (let i = 0; i < 2; i++) {
+    access = await webAccessToken(access);
+    checkAuth(generation);
+    if (cookie !== webSession()) throw fail("signIn", sessionEnded);
+    const request = {
+      ...options,
+      headers: { ...options.headers, authorization: `Bearer ${access}`, "app-platform": "WebPlayer", "user-agent": webUA },
+    };
+    res = await fetch(url, request);
+    checkAuth(generation);
+    if (cookie !== webSession()) throw fail("signIn", sessionEnded);
+    if (res.status !== 401) return res;
+  }
+  throw fail("unavailable",
+    "Spotify Web Player rejected its token. You can enter a Client ID in plugin settings to use the official Spotify Web API.");
+}
+
+async function gql(operationName, sha256Hash, variables) {
+  const res = await webRequest(pathfinder, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: webOrigin },
+    body: JSON.stringify({ operationName, variables, extensions: { persistedQuery: { version: 1, sha256Hash } } }),
+  });
+  const result = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(`Spotify ${operationName}: ${result?.errors?.[0]?.message || res.status}`);
+  // Home can include working sections even when another resolver reports an error.
+  if (!result?.data || (operationName !== "home" && result.errors?.length)) {
+    throw new Error(`Spotify ${operationName}: ${result?.errors?.[0]?.message || "no data"}`);
+  }
+  return result.data;
+}
+
+const webQuery = (operation, variables = {}) => gql(operation, webHashes[operation], variables);
+const itemsOf = (page) => Array.isArray(page?.items) ? page.items : [];
+const webText = (value) => typeof value === "string" && value ? value : undefined;
+const webId = (entry, type) => {
+  const match = webText(entry?.uri)?.match(/^spotify:(?:user:[^:]+:)?(track|album|artist|playlist|episode):([a-z0-9]+)$/i);
+  return match?.[1] === type ? match[2] : "";
+};
+const unwrapWeb = (entry) => entry?.data ?? entry;
+const webPlaylistItem = (item) => unwrapWeb(item?.itemV2);
+const webArtistNames = (page) => itemsOf(page).map((item) => {
+  const artist = unwrapWeb(item);
+  const name = webText(artist?.profile?.name) || webText(artist?.name);
+  return name ? { id: webId(artist, "artist"), name } : null;
+}).filter(Boolean);
+
+function webArtistOf(a) {
+  const id = webId(a, "artist");
+  const name = webText(a?.profile?.name);
+  if (!id || !name) return null;
+  return { id, name, imageUrl: webText(imageOf(a.visuals?.avatarImage?.sources)) };
+}
+
+function webAlbumOf(a) {
+  const id = webId(a, "album");
+  const name = webText(a?.name);
+  if (!id || !name) return null;
+  const { isoString, year, month, day } = a.date || {};
+  const released = webText(isoString)?.slice(0, 10) ||
+    [year, month, day].filter(Number.isInteger).map((part) => String(part).padStart(2, "0")).join("-");
+  return { id, name, imageUrl: webText(imageOf(a.coverArt?.sources)), artists: webArtistNames(a.artists), released: released || undefined };
+}
+
+function webTrackOf(t, album) {
+  const id = webId(t, "track");
+  const name = webText(t?.name);
+  if (!id || !name) return null;
+  const artists = t.artists ? webArtistNames(t.artists) : [...webArtistNames(t.firstArtist), ...webArtistNames(t.otherArtists)];
+  const duration = t.duration?.totalMilliseconds ?? t.trackDuration?.totalMilliseconds;
+  return {
+    id,
+    name,
+    artists,
+    album: album || webAlbumOf(t.albumOfTrack) || { id: "", name: "" },
+    duration: Number.isSafeInteger(duration) ? duration : undefined,
+    url: `${webOrigin}/track/${id}`,
+    unavailable: t.playability?.playable === false || undefined,
+  };
+}
+
+function webPlaylistOf(p) {
+  const id = webId(p, "playlist");
+  const name = webText(p?.name);
+  if (!id || !name) return null;
+  const owner = p.ownerV2?.data;
+  const me = host.storage.get(webMeKey);
+  const mine = Boolean(me && (owner?.username === me || p.currentUserCapabilities?.canEditItems));
+  const trackCount = p.content?.totalCount;
+  return {
+    id,
+    name,
+    description: webText(p.description),
+    owner: webText(owner?.name) || webText(owner?.username),
+    imageUrl: webText(imageOf(itemsOf(p.images)[0]?.sources)),
+    trackCount: Number.isSafeInteger(trackCount) ? trackCount : undefined,
+    mine: mine || undefined,
+    saved: p.following && !mine || undefined,
+  };
+}
+
+async function webAccount() {
+  const cookie = webSession();
+  if (!cookie) return null;
+  const data = await webQuery("profileAttributes");
+  const p = data.me?.profile;
+  if (!p?.username) throw new Error("Spotify Web Player did not return an account profile");
+  if (cookie !== webSession()) throw fail("signIn", sessionEnded);
+  host.storage.set(webMeKey, p.username);
+  return { id: p.username, name: p.name || p.username, imageUrl: imageOf(p.avatar?.sources) };
+}
+
+function webHomeSection(section) {
+  const data = section?.data;
+  const title = webText(data?.title?.transformedLabel) || webText(data?.title?.translatedBaseText);
+  const out = { title, tracks: [], artists: [], albums: [], playlists: [] };
+  for (const tile of itemsOf(section?.sectionItems)) {
+    const item = tile?.content?.data;
+    try {
+      const track = webTrackOf(item);
+      const artist = webArtistOf(item);
+      const album = webAlbumOf(item);
+      const playlist = webPlaylistOf(item);
+      if (track) out.tracks.push(track);
+      if (artist) out.artists.push(artist);
+      if (album) out.albums.push(album);
+      if (playlist) out.playlists.push(playlist);
+    } catch {}
+  }
+  return out.tracks.length || out.artists.length || out.albums.length || out.playlists.length ? out : null;
+}
+
+async function webHome() {
+  const data = await webQuery("home", {
+    timeZone: "UTC", sp_t: "", facet: "", sectionItemsLimit: 10,
+    homeEndUserIntegration: "INTEGRATION_WEB_PLAYER", includeHomeChapterVideoCards: false, includeEpisodeContentRatingsV2: false,
+  });
+  const home = data.home;
+  if (!home) throw new Error("Spotify Web Player did not return a home page");
+  const sections = itemsOf(home.sectionContainer?.sections).map(webHomeSection).filter(Boolean);
+  return { title: webText(home.greeting?.transformedLabel) || "Home", sections };
+}
+
+const webSearchKinds = {
+  tracks: ["searchTracks", "tracksV2", (item) => webTrackOf(unwrapWeb(item?.item))],
+  albums: ["searchAlbums", "albumsV2", (item) => webAlbumOf(unwrapWeb(item))],
+  artists: ["searchArtists", "artists", (item) => webArtistOf(unwrapWeb(item))],
+  playlists: ["searchPlaylists", "playlists", (item) => webPlaylistOf(unwrapWeb(item))],
+};
+
+function webNextOffset(page, offset) {
+  const count = itemsOf(page).length;
+  if (!count) return null;
+  const paging = page.pagingInfo;
+  const total = page.totalCount;
+  const next = paging?.nextOffset === undefined && Number.isInteger(total) ? offset + count : paging?.nextOffset;
+  return Number.isInteger(next) && next > offset && (!Number.isInteger(total) || next < total) ? next : null;
+}
+
+async function webSearch({ query, kind, offset = 0 }) {
+  if (kind === "shows") return { shows: [], more: false };
+  if (!Object.hasOwn(webSearchKinds, kind)) return { more: false };
+  const [operation, field, pick] = webSearchKinds[kind];
+  const data = await webQuery(operation, {
+    searchTerm: query, offset, limit: 10, numberOfTopResults: 5, includeAudiobooks: false,
+    includeAuthors: false, includePreReleases: false, includeAlbumPreReleases: false, includeEpisodeContentRatingsV2: false,
+  });
+  const page = data.searchV2?.[field];
+  return { [kind]: itemsOf(page).map(pick).filter(Boolean), more: webNextOffset(page, offset) !== null };
+}
+
+async function webAlbum(id) {
+  const variables = { uri: `spotify:album:${id}`, locale: "", offset: 0, limit: 50 };
+  const first = (await webQuery("getAlbum", variables)).albumUnion;
+  const album = webAlbumOf(first);
+  if (!album) throw new Error("Spotify album could not be found");
+  const tracks = [];
+  let page = first.tracksV2;
+  for (let offset = 0; ; ) {
+    tracks.push(...itemsOf(page).map((item) => webTrackOf(item?.track, album)).filter(Boolean));
+    offset = webNextOffset(page, offset);
+    if (offset === null) break;
+    page = (await webQuery("queryAlbumTracks", { ...variables, offset })).albumUnion?.tracksV2;
+  }
+  return { album: { ...album, saved: Boolean(webSession() && first.saved) }, tracks };
+}
+
+async function webArtist(id) {
+  const a = (await webQuery("queryArtistOverview", {
+    uri: `spotify:artist:${id}`, locale: "", preReleaseV2: false, includeMusicVideoPreviews: false,
+  })).artistUnion;
+  const artist = webArtistOf(a);
+  if (!artist) throw new Error("Spotify artist could not be found");
+  const d = a.discography;
+  const releases = [...itemsOf(d?.albums), ...itemsOf(d?.singles)].flatMap((group) => itemsOf(group?.releases));
+  const albums = unique([...releases, ...itemsOf(d?.popularReleasesAlbums)].map(webAlbumOf).filter(Boolean));
+  const tracks = itemsOf(d?.topTracks).map((item) => webTrackOf(item?.track)).filter(Boolean);
+  return { artist: { ...artist, following: Boolean(webSession() && a.saved) }, tracks, albums };
+}
+
+async function webPlaylist(id) {
+  const variables = { uri: `spotify:playlist:${id}`, offset: 0, limit: 50, includeEpisodeContentRatingsV2: false };
+  const first = (await webQuery("fetchPlaylist", { ...variables, enableWatchFeedEntrypoint: false })).playlistV2;
+  const playlist = webPlaylistOf(first);
+  if (!playlist) throw new Error(first?.message || "Spotify playlist could not be found");
+  const tracks = [];
+  let page = first.content;
+  for (let offset = 0; ; ) {
+    tracks.push(...itemsOf(page).map((item) => webTrackOf(webPlaylistItem(item))).filter(Boolean));
+    offset = webNextOffset(page, offset);
+    if (offset === null) break;
+    page = (await webQuery("fetchPlaylistContents", { ...variables, offset })).playlistV2?.content;
+  }
+  return { ...playlist, tracks };
+}
+
+async function webLibrary(filter, offset) {
+  requireWebSession();
+  const data = await webQuery("libraryV3", {
+    filters: [filter], order: null, textFilter: null, features: [], limit: 50, offset,
+    flatten: true, folderUri: null, includeFoldersWhenFlattening: false,
+  });
+  const page = data.me?.libraryV3;
+  if (!Array.isArray(page?.items)) throw new Error(page?.message || "Spotify did not return the library");
+  return page;
+}
+
+async function webPlaylists() {
+  if (!webSession()) return [];
+  const playlists = [];
+  for (let offset = 0; offset !== null; ) {
+    const page = await webLibrary("Playlists", offset);
+    for (const row of itemsOf(page)) {
+      const p = webPlaylistOf(unwrapWeb(row?.item));
+      if (p) playlists.push({ ...p, saved: !p.mine || undefined });
+    }
+    offset = webNextOffset(page, offset);
+  }
+  return playlists;
+}
+
+async function webLiked(offset) {
+  requireWebSession();
+  const data = await webQuery("fetchLibraryTracks", { limit: 50, offset });
+  const page = data.me?.library?.tracks;
+  if (!Array.isArray(page?.items)) throw new Error("Spotify did not return liked tracks");
+  return { tracks: page.items.map((row) => webTrackOf(unwrapWeb(row?.track))).filter(Boolean), more: webNextOffset(page, offset) !== null };
+}
+
+async function webIsLiked(ids) {
+  const entries = [];
+  for (let i = 0; i < ids.length; i += 40) {
+    const batch = ids.slice(i, i + 40);
+    const data = webSession() ? await webQuery("isCurated", { uris: batch.map(uriOf) }) : null;
+    entries.push(...batch.map((id, j) => [id, Boolean(data?.lookup?.[j]?.data?.isCurated)]));
+  }
+  return Object.fromEntries(entries);
+}
+
+async function webSavedAlbums(offset) {
+  const page = await webLibrary("Albums", offset);
+  const albums = page.items.map((row) => webAlbumOf(unwrapWeb(row?.item))).filter(Boolean).map((a) => ({ ...a, saved: true }));
+  return { albums, more: webNextOffset(page, offset) !== null };
+}
+
+async function webSetSaved(uri, on) {
+  requireWebSession();
+  await webQuery(on ? "addToLibrary" : "removeFromLibrary", { libraryItemUris: [uri] });
+}
+
+// The current Web Player writes add/remove deltas to its playlist rootlist.
+async function webSavePlaylist(id, on) {
+  requireWebSession();
+  const me = host.storage.get(webMeKey) || (await webAccount()).id;
+  const uri = `spotify:playlist:${id}`;
+  const op = on
+    ? { kind: "ADD", add: { addFirst: true, items: [{ uri, attributes: { timestamp: String(Date.now()) } }] } }
+    : { kind: "REM", rem: { itemsAsKey: true, items: [{ uri }] } };
+  const res = await webRequest(`${spclient}/playlist/v2/user/${encodeURIComponent(me)}/rootlist/changes`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ deltas: [{ ops: [op], info: { source: { client: "WEBPLAYER" } } }] }),
+  });
+  if (!res.ok) throw new Error(`Spotify could not update saved playlists (${res.status})`);
+}
+
+function needsClientId() {
+  const zh = (host.language?.() || "").toLowerCase().startsWith("zh");
+  throw fail("unsupported", zh ? "此操作需在插件设置中填写 Spotify Client ID" :
+    "This operation requires a Spotify Client ID in plugin settings");
+}
+
 // Pages.
 
 async function recentTracks() {
@@ -371,23 +941,27 @@ async function recentTracks() {
 // Spotify gives apps like this one no editorial or personalized shelves, so
 // Home is made of the listener's own history and library.
 export async function home() {
-  const [recent, topTracks, topArtists, albums] = await Promise.all([
-    recentTracks(),
-    call("GET", "/me/top/tracks", { query: { limit: 20, time_range: "short_term" } }),
-    call("GET", "/me/top/artists", { query: { limit: 20 } }),
-    call("GET", "/me/albums", { query: { limit: 20 } }),
+  if (webMode()) return webHome();
+  if (!session()) throw fail("signIn");
+  const results = await Promise.allSettled([
+    recentTracks().then((tracks) => ({ title: "Recently Played", tracks: tracks.slice(0, 20) })),
+    call("GET", "/me/top/tracks", { query: { limit: 20, time_range: "short_term" } }).then((page) => ({
+      title: "Your Top Tracks", tracks: itemsOf(page).map((t) => trackOf(t)).filter(Boolean),
+    })),
+    call("GET", "/me/top/artists", { query: { limit: 20 } }).then((page) => ({
+      title: "Your Top Artists", artists: itemsOf(page).map(artistOf).filter(Boolean),
+    })),
+    call("GET", "/me/albums", { query: { limit: 20 } }).then((page) => ({
+      title: "Saved Albums", albums: itemsOf(page).map((i) => albumOf(i?.album)).filter(Boolean),
+    })),
   ]);
-  const sections = [
-    { title: "Recently Played", tracks: recent.slice(0, 20) },
-    { title: "Your Top Tracks", tracks: topTracks.items.map((t) => trackOf(t)).filter(Boolean) },
-    { title: "Your Top Artists", artists: topArtists.items.map(artistOf).filter(Boolean) },
-    { title: "Saved Albums", albums: albums.items.map((i) => albumOf(i.album)).filter(Boolean) },
-  ];
+  if (results.every((r) => r.status === "rejected")) throw results[0].reason;
+  const sections = results.filter((r) => r.status === "fulfilled").map((r) => r.value);
   return { title: "Home", sections: sections.filter((s) => (s.tracks || s.artists || s.albums).length) };
 }
 
 export async function recent() {
-  return session() ? recentTracks() : [];
+  return !webMode() && session() ? recentTracks() : [];
 }
 
 const searchPick = {
@@ -399,6 +973,7 @@ const searchPick = {
 };
 
 export async function search({ query, kind, offset }) {
+  if (webMode()) return webSearch({ query, kind, offset });
   const pick = searchPick[kind];
   if (!pick) return { more: false };
   const type = kind.slice(0, -1);
@@ -408,6 +983,7 @@ export async function search({ query, kind, offset }) {
 }
 
 export async function album({ id }) {
+  if (webMode()) return webAlbum(id);
   const [a, [saved]] = await Promise.all([call("GET", `/albums/${id}`), contains([`spotify:album:${id}`])]);
   const items = [...a.tracks.items];
   for (let next = a.tracks.next, i = 0; next && i < 20; i++) {
@@ -419,6 +995,7 @@ export async function album({ id }) {
 }
 
 export async function artist({ id }) {
+  if (webMode()) return webArtist(id);
   const a = await call("GET", `/artists/${id}`);
   const [albums, found] = await Promise.all([
     pages(`/artists/${id}/albums`, { include_groups: "album,single", limit: 10 }, albumOf, 5),
@@ -433,6 +1010,7 @@ export async function artist({ id }) {
 // Playlists and the library.
 
 export async function playlists() {
+  if (webMode()) return webPlaylists();
   if (!session()) return [];
   const queue = host.storage.get("queue")?.id;
   return pages("/me/playlists", { limit: 50 }, (p) => {
@@ -442,40 +1020,62 @@ export async function playlists() {
 }
 
 export async function playlist({ id }) {
-  const p = await call("GET", `/playlists/${id}`);
-  let tracks;
+  if (webMode()) return webPlaylist(id);
+  const path = `/playlists/${id}`;
+  const query = { additional_types: "track,episode" };
+  let header = { id, name: "Spotify playlist" };
+  const tracks = [];
   try {
-    tracks = await pages(`/playlists/${id}/items`, { limit: 50, additional_types: "track,episode" }, (i) => trackOf(i.item || i.track), 40);
+    const p = await call("GET", path, { query });
+    header = playlistOf(p);
+    let page = p.items || p.tracks;
+    if (!Array.isArray(page?.items)) {
+      page = await call("GET", `${path}/items`, { query: { ...query, limit: 50 } });
+    }
+    for (let next, i = 0; i < 40; i++) {
+      tracks.push(...itemsOf(page).map((i) => trackOf(i?.item || i?.track)).filter(Boolean));
+      next = page.next;
+      if (!next || i === 39) break;
+      page = await call("GET", next);
+    }
   } catch (e) {
-    if (e.status !== 403) throw e;
-    throw new Error("Spotify only lets this plugin open playlists you own or collaborate on");
+    if (e.status !== 403 && e.status !== 404) throw e;
+    const notice = e.status === 403 ? "Spotify denied this app access to the playlist." :
+      "Spotify did not make these playlist items available through the Web API. This can happen with Spotify editorial playlists.";
+    header.description = [header.description, notice].filter(Boolean).join("\n\n");
   }
-  return { ...playlistOf(p), trackCount: tracks.length, tracks };
+  return { ...header, trackCount: header.trackCount ?? tracks.length, tracks };
 }
 
 export async function createPlaylist({ name }) {
+  if (webMode()) needsClientId();
   return playlistOf(await call("POST", "/me/playlists", { body: { name, public: false } }));
 }
 
 export async function renamePlaylist({ id, name }) {
+  if (webMode()) needsClientId();
   await call("PUT", `/playlists/${id}`, { body: { name } });
 }
 
 export async function deletePlaylist({ id }) {
+  if (webMode()) needsClientId();
   await setSaved(`spotify:playlist:${id}`, false);
 }
 
 export async function savePlaylist({ id, on }) {
+  if (webMode()) return webSavePlaylist(id, on);
   await setSaved(`spotify:playlist:${id}`, on);
 }
 
 export async function addToPlaylist({ id, trackIds }) {
+  if (webMode()) needsClientId();
   for (let i = 0; i < trackIds.length; i += 100) {
     await call("POST", `/playlists/${id}/items`, { body: { uris: trackIds.slice(i, i + 100).map(uriOf) } });
   }
 }
 
 export async function removeFromPlaylist({ id, trackIds }) {
+  if (webMode()) needsClientId();
   for (let i = 0; i < trackIds.length; i += 100) {
     const items = trackIds.slice(i, i + 100).map((t) => ({ uri: uriOf(t) }));
     await call("DELETE", `/playlists/${id}/items`, { body: { items } });
@@ -485,36 +1085,47 @@ export async function removeFromPlaylist({ id, trackIds }) {
 // Spotify inserts before an index of the list as it was, the app names where
 // the track ends up.
 export async function movePlaylistTrack({ id, from, to }) {
+  if (webMode()) needsClientId();
   await call("PUT", `/playlists/${id}/items`, { body: { range_start: from, insert_before: to > from ? to + 1 : to } });
 }
 
-export async function liked({ offset }) {
+export async function liked({ offset = 0 }) {
+  if (webMode()) return webLiked(offset);
   const r = await call("GET", "/me/tracks", { query: { limit: 50, offset } });
   return { tracks: r.items.map((i) => trackOf(i.track)).filter(Boolean), more: Boolean(r.next) };
 }
 
 export async function isLiked({ ids }) {
+  if (webMode()) return webIsLiked(ids);
   const saved = session() ? await contains(ids.map(uriOf)) : [];
   return Object.fromEntries(ids.map((id, i) => [id, Boolean(saved[i])]));
 }
 
 export async function like({ id, on }) {
+  if (webMode()) return webSetSaved(uriOf(id), on);
   await setSaved(uriOf(id), on);
 }
 
-export async function savedAlbums({ offset }) {
+export async function savedAlbums({ offset = 0 }) {
+  if (webMode()) return webSavedAlbums(offset);
   const r = await call("GET", "/me/albums", { query: { limit: 50, offset } });
   return { albums: r.items.map((i) => albumOf(i.album)).filter(Boolean).map((a) => ({ ...a, saved: true })), more: Boolean(r.next) };
 }
 
 export async function saveAlbum({ id, on }) {
+  if (webMode()) return webSetSaved(`spotify:album:${id}`, on);
   await setSaved(`spotify:album:${id}`, on);
+}
+
+export async function followArtist({ id, on }) {
+  if (webMode()) return webSetSaved(`spotify:artist:${id}`, on);
+  throw fail("unsupported", "Following artists is available in Spotify Web Player mode. Clear the Client ID in plugin settings to switch modes.");
 }
 
 // Podcasts.
 
 export async function shows() {
-  if (!session()) return [];
+  if (webMode() || !session()) return [];
   return pages("/me/shows", { limit: 50 }, (i) => {
     const s = showOf(i.show);
     return s && { ...s, subscribed: true };
@@ -522,6 +1133,7 @@ export async function shows() {
 }
 
 export async function show({ id, offset }) {
+  if (webMode()) needsClientId();
   const [s, page, [subscribed]] = await Promise.all([
     call("GET", `/shows/${id}`),
     call("GET", `/shows/${id}/episodes`, { query: { limit: 50, offset } }),
@@ -535,59 +1147,138 @@ export async function show({ id, offset }) {
 }
 
 export async function subscribeShow({ id, on }) {
+  if (webMode()) needsClientId();
   await setSaved(`spotify:show:${id}`, on);
 }
 
-// Lyrics, from LRCLIB: the Web API has none. A translation may come from
-// another LRCLIB entry, or from the listener's AI service when enabled.
-
+// Original lyrics and each translation source can fail independently.
 export async function lyrics({ id }) {
   if (id.startsWith("episode:")) return {};
-  const t = await call("GET", `/tracks/${id}`);
+  const deadline = Date.now() + 28000;
+  const attempt = async (read) => {
+    const left = deadline - Date.now();
+    if (left <= 0) return "";
+    try {
+      return await withTimeout(left, read);
+    } catch {
+      return "";
+    }
+  };
+  const web = webMode();
+  let metadata;
+  const track = () => metadata ||= attempt(() => withTimeout(6000, async () => {
+    if (web) return webTrackOf((await webQuery("getTrack", { uri: uriOf(id) })).trackUnion);
+    return trackOf(await call("GET", `/tracks/${id}`));
+  }));
+
+  let lrc = web && webSession() ? await attempt(() => spotifyLyrics(id)) : "";
+  if (!lrc) {
+    const t = await track();
+    if (!t) return {};
+    lrc = await attempt(() => lrclibLyrics(t));
+  }
+  if (!lrc) return {};
+
+  const lang = (host.language() || "en").toLowerCase();
+  const chinese = lang.startsWith("zh");
+  if (chinese && isMostlyCJK(lrc)) return { lrc };
+  let translation = await attempt(() => cachedTranslation(id, lang));
+  if (chinese && !translation) {
+    const t = await track();
+    if (t) {
+      translation = await attempt(() => lrclibChinese(t));
+      if (!translation) translation = await attempt(() => neteaseChinese(t));
+      if (translation) rememberTranslation(id, lang, translation, "");
+    }
+  }
+  if (!translation) translation = await attempt(() => aiTranslation(id, lang, lrc, deadline));
+  return translation ? { lrc, translation } : { lrc };
+}
+
+async function withTimeout(ms, action) {
+  const controller = new AbortController();
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error("Request timed out"));
+      controller.abort();
+    }, ms);
+  });
+  try {
+    return await Promise.race([action(controller.signal), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function timedJSON(url, options, ms) {
+  return withTimeout(ms, async (signal) => {
+    const res = await fetch(url, { ...options, signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  });
+}
+
+async function spotifyLyrics(id) {
+  return withTimeout(6000, async (signal) => {
+    const url = `${spclient}/color-lyrics/v2/track/${id}?format=json&market=from_token`;
+    const res = await webRequest(url, { signal });
+    if (!res.ok) return "";
+    const { lyrics } = await res.json();
+    if (!["LINE_SYNCED", "SYLLABLE_SYNCED", "SYNCED"].includes(lyrics?.syncType)) return "";
+    return (lyrics.lines || []).map((line) => {
+      const start = Number(line?.startTimeMs);
+      if (line?.startTimeMs == null || !Number.isFinite(start) || start < 0 || typeof line.words !== "string") return "";
+      const min = String(Math.floor(start / 60000)).padStart(2, "0");
+      const sec = String(Math.floor(start / 1000) % 60).padStart(2, "0");
+      const ms = String(Math.floor(start) % 1000).padStart(3, "0");
+      return `[${min}:${sec}.${ms}]${line.words.replace(/[\r\n]+/g, " ")}`;
+    }).filter(Boolean).join("\n");
+  });
+}
+
+const lrclibHeaders = { "user-agent": "mygo-music-spotify/0.4.2" };
+
+async function lrclibLyrics(t) {
   const query = new URLSearchParams({
     track_name: t.name,
     artist_name: t.artists[0]?.name || "",
     album_name: t.album?.name || "",
-    duration: String(Math.round(t.duration_ms / 1000)),
+    duration: t.duration ? String(Math.round(t.duration / 1000)) : "",
   });
-  let found;
-  try {
-    const res = await timedFetch(`https://lrclib.net/api/get?${query}`, { headers: { "user-agent": "mygo-music-spotify/0.4.2" } }, 8000);
-    if (!res.ok) return {};
-    found = await res.json();
-  } catch {
-    return {};
-  }
-  if (!found.syncedLyrics) return {};
-
-  const lang = (host.language() || "en").toLowerCase();
-  const lrc = found.syncedLyrics;
-  if (lang.startsWith("zh") && isMostlyCJK(lrc)) return { lrc };
-
-  const cached = cachedTranslation(id, lang);
-  if (cached) return { lrc, translation: cached };
-
-  // A translation is a bonus: anything that goes wrong leaves the original
-  // lyrics alone, and never breaks the player.
-  try {
-    const libraryTranslation = lang.startsWith("zh") ? await lrclibChinese(t) : "";
-    if (libraryTranslation) {
-      rememberTranslation(id, lang, libraryTranslation);
-      return { lrc, translation: libraryTranslation };
-    }
-    const translated = await aiTranslation(id, lang, lrc);
-    if (translated) return { lrc, translation: translated };
-  } catch {}
-  return { lrc };
+  const found = await timedJSON(`https://lrclib.net/api/get?${query}`, { headers: lrclibHeaders }, 6000);
+  return typeof found?.syncedLyrics === "string" ? found.syncedLyrics : "";
 }
 
-async function timedFetch(url, options, ms) {
-  return Promise.race([
-    fetch(url, options),
-    sleep(ms).then(() => {
-      throw new Error("lyrics request timed out");
-    }),
-  ]);
+function lyricMatchKey(name) {
+  return String(name || "").normalize("NFKD").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+async function neteaseChinese(t) {
+  const titleKey = (name) => lyricMatchKey(String(name || "").replace(/\s*\((?:feat\.?|ft\.?|featuring)\s[^)]*\)\s*$/i, ""));
+  const title = titleKey(t.name);
+  const artists = t.artists.map((a) => lyricMatchKey(a.name));
+  if (!title || !artists.some(Boolean) || !t.duration) return "";
+  const deadline = Date.now() + 6000;
+  const query = new URLSearchParams({ s: `${t.name} ${t.artists[0].name}`, type: "1", limit: "10" });
+  const origin = "https://music.163.com";
+  const headers = { "user-agent": webUA, referer: `${origin}/` };
+  const data = await timedJSON(`${origin}/api/search/get/web?${query}`, { headers }, 6000);
+  const tolerance = Math.min(8000, Math.max(3000, t.duration * 0.02));
+  const matches = (data.result?.songs || []).filter((song) => {
+    const credits = song?.artists || song?.ar || [];
+    const length = Number(song?.duration ?? song?.dt);
+    return song?.id && [song.name, ...(song.alias || [])].some((name) => titleKey(name) === title) &&
+      credits.some((artist) => artist.name && artists.includes(lyricMatchKey(artist.name))) &&
+      Math.abs(length - t.duration) <= tolerance;
+  });
+  matches.sort((a, b) => Math.abs((a.duration ?? a.dt) - t.duration) - Math.abs((b.duration ?? b.dt) - t.duration));
+  const left = deadline - Date.now();
+  if (!matches.length || left <= 0) return "";
+  const lrcQuery = new URLSearchParams({ id: String(matches[0].id), lv: "-1", tv: "-1", kv: "-1" });
+  const found = await timedJSON(`${origin}/api/song/lyric?${lrcQuery}`, { headers }, left);
+  const lrc = found.tlyric?.lyric;
+  return typeof lrc === "string" && lrcEntries(lrc).length ? lrc : "";
 }
 
 function isCJK(ch) {
@@ -601,16 +1292,15 @@ function isCJK(ch) {
 
 function isMostlyCJK(text) {
   let total = 0;
+  let cjk = 0;
+  let kana = 0;
   for (const ch of text) {
     if (/\s/.test(ch) || /[\[\]0-9:.\-]/.test(ch)) continue;
     total++;
-  }
-  if (total === 0) return false;
-  let cjk = 0;
-  for (const ch of text) {
     if (isCJK(ch)) cjk++;
+    if (/[\u3041-\u30ff]/.test(ch)) kana++;
   }
-  return cjk / total >= 0.3;
+  return total > 0 && cjk / total >= 0.3 && kana / total < 0.05;
 }
 
 const lrcLine = /^(\[[^\]]+\])+(.*)$/;
@@ -642,14 +1332,13 @@ function cachedTranslation(id, lang) {
   const model = (host.setting("aiModel") || "").trim();
   let value = host.storage.get(cacheKey(id, lang, model));
   if (!value && model) {
-    // Lyrics found in LRCLIB are cached before a model is chosen; reuse them.
+    // Human translations are reusable with any AI model.
     value = host.storage.get(cacheKey(id, lang, ""));
   }
   return typeof value === "string" && value.includes("[") ? value : "";
 }
 
-function rememberTranslation(id, lang, lrc) {
-  const model = (host.setting("aiModel") || "").trim();
+function rememberTranslation(id, lang, lrc, model = (host.setting("aiModel") || "").trim()) {
   try {
     host.storage.set(cacheKey(id, lang, model), lrc);
   } catch {}
@@ -657,11 +1346,7 @@ function rememberTranslation(id, lang, lrc) {
 
 async function lrclibChinese(t) {
   const q = `${t.name} ${t.artists[0]?.name || ""}`.trim();
-  const res = await timedFetch(`https://lrclib.net/api/search?q=${encodeURIComponent(q)}`, {
-    headers: { "user-agent": "mygo-music-spotify/0.4.2" },
-  }, 8000);
-  if (!res.ok) return "";
-  const found = await res.json();
+  const found = await timedJSON(`https://lrclib.net/api/search?q=${encodeURIComponent(q)}`, { headers: lrclibHeaders }, 6000);
   for (const item of Array.isArray(found) ? found.slice(0, 10) : []) {
     if (item?.syncedLyrics && isMostlyCJK(item.syncedLyrics)) return item.syncedLyrics;
   }
@@ -906,7 +1591,7 @@ const aiBudgetMs = 20000;
 const aiBatchMs = 25000;
 const aiBatchLines = 100;
 
-async function aiTranslation(id, lang, lrc) {
+async function aiTranslation(id, lang, lrc, lyricsDeadline) {
   if (host.setting("aiTranslate") !== "true") return "";
   const base = aiBaseURL();
   const key = host.setting("aiApiKey") || "";
@@ -916,7 +1601,7 @@ async function aiTranslation(id, lang, lrc) {
   const entries = lrcEntries(lrc);
   if (!entries.length) return "";
   const translated = new Map();
-  const deadline = Date.now() + aiBudgetMs;
+  const deadline = Math.min(lyricsDeadline, Date.now() + aiBudgetMs);
   for (let start = 0; start < entries.length; start += aiBatchLines) {
     const left = deadline - Date.now();
     if (left <= 1000) break;
@@ -939,24 +1624,17 @@ async function translateBatch(base, key, model, lang, batch, timeout) {
     `Return only JSON: {"lines":[{"i":<line number>,"text":"<translation>"}]}. ` +
     `Include every line exactly once.\n\n${numbered}`;
   try {
-    const res = await Promise.race([
-      fetch(`${base}/responses`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${key}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({
-          model,
-          input: prompt,
-        }),
+    const data = await timedJSON(`${base}/responses`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${key}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        model,
+        input: prompt,
       }),
-      sleep(timeout).then(() => {
-        throw new Error("AI lyric translation timed out");
-      }),
-    ]);
-    if (!res.ok) return [];
-    const data = await res.json();
+    }, timeout);
     const text = responseText(data);
     const parsed = parseLinesJSON(text);
     return parsed.filter((item) => Number.isInteger(item.i) && typeof item.text === "string" && batch.some((e) => e.i + 1 === item.i));
@@ -1072,7 +1750,7 @@ function startHelper() {
         helperProcess = p;
         let token = {};
         try {
-          const s = session();
+          const s = webMode() ? null : session();
           const hasStreaming = String(s?.scope || "").split(/\s+/).includes("streaming");
           if (s && hasStreaming) token = { accessToken: await accessToken(), username: host.storage.get("me") || "" };
         } catch {}
@@ -1171,7 +1849,12 @@ async function waitForAudio(status) {
 
 // The app's player and download manager read this same MP3/FLAC stream.
 export async function stream({ id, quality }) {
-  if (!session()) throw fail("signIn");
+  if (webMode()) {
+    requireWebSession();
+    await webAccessToken();
+  } else if (!session()) {
+    throw fail("signIn");
+  }
   await waitForAudio(await startHelper());
   const uri = uriOf(id);
   const query = new URLSearchParams({ uri, quality: musicQuality(quality) });
