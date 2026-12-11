@@ -370,7 +370,7 @@ func (m *sessionManager) loginWithClientToken(ctx context.Context, client *http.
 	return l5, nil
 }
 
-func rejectedAudioCredentials(err error) bool {
+func shouldPairAfterAPError(err error, usingWebToken bool) bool {
 	var loginErr *ap.AccesspointLoginError
 	if !errors.As(err, &loginErr) {
 		return false
@@ -378,6 +378,8 @@ func rejectedAudioCredentials(err error) bool {
 	switch loginErr.Message.GetErrorCode() {
 	case pbspotify.ErrorCode_BadCredentials, pbspotify.ErrorCode_CouldNotValidateCredentials:
 		return true
+	case pbspotify.ErrorCode_InvalidAppKey, pbspotify.ErrorCode_ApplicationBanned:
+		return usingWebToken
 	default:
 		return false
 	}
@@ -427,7 +429,7 @@ func (m *sessionManager) connect(ctx context.Context, forceDevice bool) (err err
 	authenticated := false
 	if !forceDevice && state.Username != "" && len(state.Credentials) > 0 {
 		if err := accesspoint.ConnectStored(ctx, state.Username, state.Credentials); err != nil {
-			if !rejectedAudioCredentials(err) {
+			if !shouldPairAfterAPError(err, false) {
 				return fmt.Errorf("connect with stored Spotify audio credentials: %w", err)
 			}
 			m.log.WithError(err).Warnf("stored audio login failed; asking to pair again")
@@ -438,7 +440,7 @@ func (m *sessionManager) connect(ctx context.Context, forceDevice bool) (err err
 		}
 	} else if !forceDevice && webToken != "" {
 		if err := accesspoint.ConnectSpotifyToken(ctx, webUser, webToken); err != nil {
-			if !rejectedAudioCredentials(err) {
+			if !shouldPairAfterAPError(err, true) {
 				return fmt.Errorf("connect with Spotify Web API token: %w", err)
 			}
 			m.log.WithError(err).Warnf("Web API token could not start the audio session; falling back to device login")

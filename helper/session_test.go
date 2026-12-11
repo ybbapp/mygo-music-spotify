@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -11,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/devgianlu/go-librespot/ap"
+	pbspotify "github.com/devgianlu/go-librespot/proto/spotify"
 	pbhttp "github.com/devgianlu/go-librespot/proto/spotify/clienttoken/http/v0"
 	pblogin "github.com/devgianlu/go-librespot/proto/spotify/login5/v3"
 	credentialspb "github.com/devgianlu/go-librespot/proto/spotify/login5/v3/credentials"
@@ -32,6 +35,35 @@ func authResponse(code int, body string) *http.Response {
 }
 
 const testDeviceID = "0123456789012345678901234567890123456789"
+
+func TestShouldPairAfterAPError(t *testing.T) {
+	for _, tt := range []struct {
+		code     pbspotify.ErrorCode
+		webToken bool
+		stored   bool
+	}{
+		{pbspotify.ErrorCode_BadCredentials, true, true},
+		{pbspotify.ErrorCode_CouldNotValidateCredentials, true, true},
+		{pbspotify.ErrorCode_InvalidAppKey, true, false},
+		{pbspotify.ErrorCode_ApplicationBanned, true, false},
+		{pbspotify.ErrorCode_PremiumAccountRequired, false, false},
+	} {
+		t.Run(tt.code.String(), func(t *testing.T) {
+			err := fmt.Errorf("AP connection failed: %w", &ap.AccesspointLoginError{
+				Message: &pbspotify.APLoginFailed{ErrorCode: tt.code.Enum()},
+			})
+			if got := shouldPairAfterAPError(err, true); got != tt.webToken {
+				t.Errorf("pair after Web API token failure = %v, want %v", got, tt.webToken)
+			}
+			if got := shouldPairAfterAPError(err, false); got != tt.stored {
+				t.Errorf("pair after stored credential failure = %v, want %v", got, tt.stored)
+			}
+		})
+	}
+	if shouldPairAfterAPError(context.DeadlineExceeded, true) || shouldPairAfterAPError(context.DeadlineExceeded, false) {
+		t.Error("a timeout should never trigger pairing")
+	}
+}
 
 func testCachedState() *persistedState {
 	return &persistedState{
