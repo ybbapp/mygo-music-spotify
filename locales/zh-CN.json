@@ -1,0 +1,16 @@
+{
+  "Spotify": "Spotify 连接",
+  "Client ID (Optional)": "Client ID（可选）",
+  "Leave blank for Web Player. Paste a Spotify Developer Client ID (redirect http://127.0.0.1:43110/callback) to use the official Web API.": "留空默认使用网页端登录；填写自建应用 Client ID（回调 http://127.0.0.1:43110/callback）则切换官方 Web API。",
+  "Web Player Cookie (Optional)": "网页端 Cookie（可选）",
+  "Paste sp_dc from open.spotify.com on Linux, or to skip the sign-in window.": "Linux 或不想弹窗登录时，粘贴 open.spotify.com 的 sp_dc Cookie。",
+  "AI Lyrics Translation": "AI 歌词翻译",
+  "Translate lyrics with AI": "使用 AI 翻译歌词",
+  "Use the AI service below when no human translation is found. Off by default.": "未找到人工译文时，使用下方 AI 服务翻译同步歌词（默认关闭）。",
+  "AI Base URL": "AI 接口地址",
+  "OpenAI-compatible Responses API base URL, e.g. https://api.openai.com/v1.": "兼容 OpenAI Responses API 的地址，例如 https://api.openai.com/v1。",
+  "AI API Key": "AI API Key",
+  "Sent as Bearer token only to the AI Base URL above.": "仅以 Bearer 鉴权发送到上方 AI 接口地址。",
+  "AI Model": "AI 模型",
+  "Enter a model ID or choose one from the server list.": "输入模型 ID，或点击右侧从服务端列表选择。"
+}

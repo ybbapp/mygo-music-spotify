@@ -19,7 +19,7 @@ stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/bin"
 cp "$root/plugin.json" "$root/index.js" "$root/README.md" "$root/README.zh-CN.md" "$root/THIRD_PARTY_NOTICES.md" "$stage/"
-cp -R "$root/LICENSES" "$stage/"
+cp -R "$root/LICENSES" "$root/locales" "$stage/"
 cp "$root/bin/helper-${goos}-${goarch}${ext}" "$stage/bin/"
 chmod 0755 "$stage/bin/helper-${goos}-${goarch}${ext}"
 (
