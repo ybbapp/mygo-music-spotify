@@ -669,6 +669,7 @@ async function lrclibChinese(t) {
 
 const modelCatalogURL = "https://models.dev/api.json";
 const modelCatalogKey = "ai-model-catalog:v1";
+const modelCatalogVersion = 2;
 const modelCatalogTTL = 24 * 60 * 60 * 1000;
 const modelProviderPrefix = /^(openai|anthropic|google|deepseek|mistral|meta-llama|x-ai|qwen|openrouter|models)\//i;
 let modelCatalog;
@@ -693,7 +694,7 @@ export async function settingOptions({ key }) {
     return {
       value: id,
       label: model?.name || name || id,
-      detail: model?.detail || owner,
+      detail: catalogModelDetail(model) || owner,
     };
   });
 }
@@ -752,7 +753,7 @@ function loadModelCatalog() {
 async function refreshModelCatalog() {
   try {
     const saved = host.storage.get(modelCatalogKey);
-    if (saved?.expires > Date.now() && Array.isArray(saved.providers)) {
+    if (saved?.version === modelCatalogVersion && saved.expires > Date.now() && Array.isArray(saved.providers)) {
       modelCatalog = { expires: saved.expires, index: indexModelCatalog(saved.providers) };
       return modelCatalog.index;
     }
@@ -764,7 +765,7 @@ async function refreshModelCatalog() {
     const expires = Date.now() + modelCatalogTTL;
     modelCatalog = { expires, index: indexModelCatalog(providers) };
     try {
-      host.storage.set(modelCatalogKey, { expires, providers });
+      host.storage.set(modelCatalogKey, { version: modelCatalogVersion, expires, providers });
     } catch {}
     return modelCatalog.index;
   } catch {
@@ -781,17 +782,16 @@ function compactModelCatalog(data) {
     const models = [];
     for (const [modelKey, model] of Object.entries(provider.models)) {
       if (!model || typeof model !== "object") continue;
-      const parts = [];
-      for (const [count, suffix] of [[model.limit?.context, "ctx"], [model.limit?.output, "out"]]) {
-        if (count > 0) {
-          const size = count >= 1000 ? `${Math.round(count / 100) / 10}K` : String(count);
-          parts.push(`${size} ${suffix}`);
-        }
-      }
-      if (Number.isFinite(model.cost?.input) && Number.isFinite(model.cost?.output)) {
-        parts.push(`$${model.cost.input}/$${model.cost.output} per 1M (${provider.name || id})`);
-      }
-      models.push({ id: model.id || modelKey, name: model.name, detail: parts.join(" · ") });
+      const price = Number.isFinite(model.cost?.input) && Number.isFinite(model.cost?.output)
+        ? `$${model.cost.input}/$${model.cost.output} per 1M (${provider.name || id})`
+        : undefined;
+      models.push({
+        id: model.id || modelKey,
+        name: model.name,
+        context: model.limit?.context,
+        output: model.limit?.output,
+        price,
+      });
     }
     providers.push({ id, hostname: modelHostname(provider.api), models });
   }
@@ -851,22 +851,54 @@ function matchCatalogModel(index, id, owner, hostname) {
     if (prefix === model.provider) score++;
     return score;
   }
-  // A tie across providers has no reliable pricing source. Use the metadata
-  // only when all tied candidates present the same name and details.
-  let best;
+  const best = new Map();
   let bestScore = -1;
-  let ambiguous = false;
   for (const model of matches) {
     const rank = score(model);
+    if (rank < bestScore) continue;
     if (rank > bestScore) {
-      best = model;
+      best.clear();
       bestScore = rank;
-      ambiguous = false;
-    } else if (rank === bestScore && (model.name !== best.name || model.detail !== best.detail)) {
-      ambiguous = true;
+    }
+    if (!best.has(model.provider)) best.set(model.provider, []);
+    best.get(model.provider).push(model);
+  }
+
+  // Each provider gets one vote per field, even if normalization matched several of its IDs.
+  const candidates = [...best.values()];
+  const common = (field) => modelConsensus(candidates.map((models) => modelConsensus(models.map((model) => model[field]))));
+  const [firstProvider] = candidates;
+  const price = firstProvider[0].price;
+  return {
+    name: common("name"),
+    context: common("context"),
+    output: common("output"),
+    price: candidates.length === 1 && firstProvider.every((model) => model.price === price) ? price : undefined,
+  };
+}
+
+function modelConsensus(values) {
+  const votes = new Map();
+  for (const value of values) {
+    if (!value) continue;
+    const count = (votes.get(value) || 0) + 1;
+    if (count > values.length / 2) return value;
+    votes.set(value, count);
+  }
+  return undefined;
+}
+
+function catalogModelDetail(model) {
+  if (!model) return "";
+  const parts = [];
+  for (const [count, suffix] of [[model.context, "ctx"], [model.output, "out"]]) {
+    if (count > 0) {
+      const size = count >= 1000 ? `${Math.round(count / 100) / 10}K` : String(count);
+      parts.push(`${size} ${suffix}`);
     }
   }
-  return ambiguous ? undefined : best;
+  if (model.price) parts.push(model.price);
+  return parts.join(" · ");
 }
 
 const aiBudgetMs = 20000;

@@ -97,6 +97,27 @@ test("uses the base URL to resolve duplicate catalog IDs and the default base wh
   assert.deepEqual(requests[0], { url: `${defaultBase}/models`, auth: undefined });
 });
 
+test("shows agreed model specs without provider pricing on a relay with an unknown provider", async (t) => {
+  const id = "gpt-4o-mini";
+  const openAIModel = catalog.openai.models[id];
+  const { request } = await setup(t, {
+    settings: { aiBaseUrl: "https://relay.example.com/v1" },
+    models: { data: [{ id, owned_by: "system" }] },
+    publicCatalog: {
+      openai: catalog.openai,
+      gateway: {
+        id: "gateway", name: "Gateway",
+        models: { [id]: { ...openAIModel, cost: { input: 0.2, output: 0.8 } } },
+      },
+      azure: {
+        ...catalog.azure,
+        models: { [id]: { ...catalog.azure.models[id], cost: { input: 0.3, output: 1.2 } } },
+      },
+    },
+  });
+  assert.deepEqual(await request(), [{ value: id, label: "GPT-4o mini", detail: "128K ctx · 16.4K out" }]);
+});
+
 test("keeps endpoint models available when the catalog fails and retries later", async (t) => {
   let calls = 0;
   const { request } = await setup(t, {
@@ -145,6 +166,10 @@ test("refreshes endpoint choices while reusing the catalog across calls and plug
   const restarted = await setup(t, options);
   assert.equal((await restarted.request())[0].label, "GPT-4o mini");
   assert.equal(restarted.requests.length, 1);
+  for (const value of stored.values()) delete value.version;
+  const oldFormat = await setup(t, options);
+  assert.match((await oldFormat.request())[0].detail, /128K ctx.*OpenAI/);
+  assert.equal(oldFormat.requests.filter(({ url }) => url === catalogURL).length, 1);
   for (const value of stored.values()) value.expires = 0;
   const expired = await setup(t, options);
   await expired.request();
