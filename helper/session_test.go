@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/devgianlu/go-librespot/ap"
+	"github.com/devgianlu/go-librespot/login5"
 	pbspotify "github.com/devgianlu/go-librespot/proto/spotify"
 	pbhttp "github.com/devgianlu/go-librespot/proto/spotify/clienttoken/http/v0"
 	pblogin "github.com/devgianlu/go-librespot/proto/spotify/login5/v3"
@@ -364,5 +366,20 @@ func TestLogoutForgetsAudioCredentials(t *testing.T) {
 	}
 	if _, err := os.Stat(statePath(dir)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRejectedLogin5CredentialsOnlyMatchesInvalidCredentials(t *testing.T) {
+	if !rejectedLogin5Credentials(fmt.Errorf("Spotify login5: %w", &login5.LoginError{Code: pblogin.LoginError_INVALID_CREDENTIALS})) {
+		t.Fatal("expected INVALID_CREDENTIALS to trigger device pairing fallback")
+	}
+	for _, err := range []error{
+		fmt.Errorf("Spotify login5: %w", &login5.LoginError{Code: pblogin.LoginError_TRY_AGAIN_LATER}),
+		fmt.Errorf("Spotify login5: %w", &login5.HTTPError{StatusCode: http.StatusServiceUnavailable}),
+		errors.New("network timeout"),
+	} {
+		if rejectedLogin5Credentials(err) {
+			t.Fatalf("unexpected pairing fallback for %v", err)
+		}
 	}
 }

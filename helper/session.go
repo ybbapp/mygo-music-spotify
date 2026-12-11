@@ -23,6 +23,7 @@ import (
 	pbspotify "github.com/devgianlu/go-librespot/proto/spotify"
 	pbdata "github.com/devgianlu/go-librespot/proto/spotify/clienttoken/data/v0"
 	pbhttp "github.com/devgianlu/go-librespot/proto/spotify/clienttoken/http/v0"
+	login5pb "github.com/devgianlu/go-librespot/proto/spotify/login5/v3"
 	credentialspb "github.com/devgianlu/go-librespot/proto/spotify/login5/v3/credentials"
 	"github.com/devgianlu/go-librespot/spclient"
 	"golang.org/x/oauth2"
@@ -385,6 +386,11 @@ func shouldPairAfterAPError(err error, usingWebToken bool) bool {
 	}
 }
 
+func rejectedLogin5Credentials(err error) bool {
+	var loginErr *login5.LoginError
+	return errors.As(err, &loginErr) && loginErr.Code == login5pb.LoginError_INVALID_CREDENTIALS
+}
+
 func (m *sessionManager) connect(ctx context.Context, forceDevice bool) (err error) {
 	m.mu.Lock()
 	state := *m.state
@@ -427,6 +433,7 @@ func (m *sessionManager) connect(ctx context.Context, forceDevice bool) (err err
 	}()
 
 	authenticated := false
+	usedDeviceAuth := false
 	if !forceDevice && state.Username != "" && len(state.Credentials) > 0 {
 		if err := accesspoint.ConnectStored(ctx, state.Username, state.Credentials); err != nil {
 			if !shouldPairAfterAPError(err, false) {
@@ -454,13 +461,11 @@ func (m *sessionManager) connect(ctx context.Context, forceDevice bool) (err err
 		if err := m.deviceAuthorize(ctx, accesspoint); err != nil {
 			return err
 		}
+		usedDeviceAuth = true
 	}
 
-	state.Username = accesspoint.Username()
-	state.Credentials = append([]byte(nil), accesspoint.StoredCredentials()...)
-	if err := m.persistState(ctx, state); err != nil {
-		return err
-	}
+	candUser := accesspoint.Username()
+	candCreds := append([]byte(nil), accesspoint.StoredCredentials()...)
 
 	sess := &spotifySession{ap: accesspoint, client: m.client, log: m.log}
 	authClient := *m.client
@@ -470,10 +475,35 @@ func (m *sessionManager) connect(ctx context.Context, forceDevice bool) (err err
 	}
 	authClient.Transport = clientTokenTransport{transport, &sess.clientTokenRejected}
 	l5, err := m.loginWithClientToken(ctx, &authClient, &sess.clientTokenRejected, &state, &credentialspb.StoredCredential{
-		Username: state.Username,
-		Data:     state.Credentials,
+		Username: candUser,
+		Data:     candCreds,
 	})
+	if err != nil && !usedDeviceAuth && rejectedLogin5Credentials(err) {
+		m.log.WithError(err).Warnf("Spotify login5 rejected audio credentials; falling back to device login")
+		state.Username = ""
+		state.Credentials = nil
+		if persistErr := m.persistState(ctx, state); persistErr != nil {
+			return persistErr
+		}
+		accesspoint.Close()
+		accesspoint = ap.NewAccesspoint(m.log, apAddr, state.DeviceID)
+		sess.ap = accesspoint
+		if err := m.deviceAuthorize(ctx, accesspoint); err != nil {
+			return err
+		}
+		candUser = accesspoint.Username()
+		candCreds = append([]byte(nil), accesspoint.StoredCredentials()...)
+		l5, err = m.loginWithClientToken(ctx, &authClient, &sess.clientTokenRejected, &state, &credentialspb.StoredCredential{
+			Username: candUser,
+			Data:     candCreds,
+		})
+	}
 	if err != nil {
+		return err
+	}
+	state.Username = candUser
+	state.Credentials = candCreds
+	if err := m.persistState(ctx, state); err != nil {
 		return err
 	}
 	spAddr, err := resolver.GetSpclient(ctx)
