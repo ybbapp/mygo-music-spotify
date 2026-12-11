@@ -162,17 +162,18 @@ librespot fork：
   4. `helper/session.go` 的 `connect()` 失败未写日志，排查困难。
 - **落地修复**：记录 `client_token_refresh_at` / `client_token_expires_at`（旧版无时间戳缓存自动刷新），`login5` 返回 401 时刷新 `client_token` 并重试一次（保留音频凭证），长驻会话拦截 `EXPIRED_CLIENTTOKEN` 自动重连，补齐错误日志，且 `waitForAudio` 仅先做不带 `new=1` 的普通重连。
 
-### 9.2 体验问题：希望固定 `client_id`，避免每个用户手动创建和填写（已调研）
+### 9.2 体验问题：希望固定 `client_id`，避免每个用户手动创建和填写（已实现双模式）
 
-- **诉求**：不想让用户去 Spotify Developer Dashboard 建 App 并手动填 `client_id`，希望固定内置（例如复用作者自己 Premium 账号建的 `client_id`）。
+- **诉求**：不想让用户去 Spotify Developer Dashboard 建 App 并手动填 `client_id`，希望免配置开箱即用，同时能浏览官方歌单和推荐。
 - **已核实限制（含 2026-12-08 Spotify 开发者新政）**：
   - Spotify 于 2026-12-08 将原 Development Mode 改名为 **Personal**、原 Extended Quota 改名为 **Business**。
   - **Personal 档位仍不能公开给任意其他 Premium 用户复用**：需要手动在 `User Management` 加白名单（Owner + 最多 5 位测试用户），未加白名单用户调 `/me` 会被拒。
   - **Business 档位已取消旧的 25 万 MAU 门槛**，面向全部 Spotify 用户开放，但要求企业主体 + KYB 验证 + 集成审批；并且 Spotify 政策禁止协助永久保存/下载音频，当前本地 helper 解密输出 MP3/FLAC 给下载管理器的形态无法通过 Business 审核。
-  - **12 月歌单规则更新**：有权访问的用户创建公开歌单在 Personal/Business 下均可读取条目，Spotify 官方编辑歌单在 Personal 下返回 404（后续可把 `index.js` 对 items 403 的硬编码提示调整为按实际状态区分）。
-- **结论与方向**：
-  - 复用 `go-librespot` 内置一方客户端 ID（`65b708073fc0480ea92a077233ca87bd`）做公开版 Web API 默认客户端存在 429 / AP-Login5 故障记录与条款风险，不建议作为公开版默认方案。
-  - 个人/小圈子继续使用当前形态时保留用户自带 Personal `client_id`；若未来做面向公众免填 `client_id` 的公开版，需以企业主体申请 Business App 并改走合乎政策的播放方式（去下载，如 Connect / Web Playback SDK）。
+  - **12 月歌单规则更新**：有权访问的用户创建公开歌单在 Personal/Business 下均可读取条目，Spotify 官方编辑歌单在 Personal 下返回 404。
+- **落地实现**：
+  - **默认免填 `client_id`（Web Player 模式）**：`clientId` 留空时默认使用 `sp_dc`（内嵌登录窗 `host.webSignIn` 或可选 `spDc` 设置项）+ TOTP + Pathfinder GraphQL，免建 Developer App、无 5 人限制、支持匿名浏览与 Spotify 官方编辑歌单/推荐，并优先接入 Spotify 官方逐行歌词（回退 LRCLIB → 网易云人工译文 → 可选 AI 翻译）。
+  - **保留 `client_id` 作为可选官方 Web API 模式**：填写 `clientId` 即切回 PKCE 公开 Web API，保留完整歌单编排与播客能力，并已适配 2026-12 歌单内嵌 `items` 复用与 403/404 优雅降级，兼作网页端接口变动时的兜底方案。
+  - 两种模式均统一继续使用自带 Go `go-librespot` helper 提供真 Spotify MP3/FLAC 播放与下载。
 
 ### 9.3 体验问题：AI 歌词翻译的模型选择配置过于原始（已实现）
 
