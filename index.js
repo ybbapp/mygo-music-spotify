@@ -1441,7 +1441,7 @@ async function spotifyLyrics(id) {
   });
 }
 
-const lrclibHeaders = { "user-agent": "mygo-music-spotify/0.5.0" };
+const lrclibHeaders = { "user-agent": "mygo-music-spotify/0.5.1" };
 
 async function lrclibLyrics(t) {
   const query = new URLSearchParams({
