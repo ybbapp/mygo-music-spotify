@@ -587,6 +587,23 @@ function episodeOf(e, show = e?.show || {}) {
   };
 }
 
+const htmlEntities = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
+
+function cleanDescription(text) {
+  if (typeof text !== "string" || !text) return undefined;
+  const cleaned = text
+    .replace(/<[^>]*>/g, "")
+    .replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi, (m, code) => {
+      const key = code.toLowerCase();
+      if (Object.hasOwn(htmlEntities, key)) return htmlEntities[key];
+      const num = key.startsWith("#x") ? parseInt(key.slice(2), 16) : parseInt(key.slice(1), 10);
+      return Number.isFinite(num) && num > 0 && num <= 0x10ffff ? String.fromCodePoint(num) : m;
+    })
+    .replace(/[ \t\u00a0]+/g, " ")
+    .trim();
+  return cleaned || undefined;
+}
+
 function playlistOf(p) {
   if (!p) return null;
   const mine = (p.owner?.id && p.owner.id === host.storage.get("me")) || p.collaborative;
@@ -594,7 +611,7 @@ function playlistOf(p) {
     id: p.id,
     name: p.name,
     imageUrl: imageOf(p.images),
-    description: p.description || undefined,
+    description: cleanDescription(p.description),
     owner: p.owner?.display_name || p.owner?.id,
     trackCount: (p.items || p.tracks)?.total,
     mine: mine || undefined,
@@ -611,6 +628,10 @@ const unique = (tracks) => [...new Map(tracks.map((t) => [t.id, t])).values()];
 const webHashes = {
   profileAttributes: "08ffb4730af3746e04a8301396f20875dbbce10c75243803091a9274eacc8ac0",
   home: "b15801631eddd11480e2ffff75f2e7e68678c3f2fa4e9893829ee6b7dff1ff0b",
+  homeSection: "b15801631eddd11480e2ffff75f2e7e68678c3f2fa4e9893829ee6b7dff1ff0b",
+  browseAll: "dbd8b55e09a58afc52eab438bc228ba28fd72ac2f2148c6c26354980e4579001",
+  browsePage: "6725ed9af4252225fb94a93debf333e019889f1e2ee732642a3285d0f342ed2d",
+  browseSection: "eec3907047e0e3b0810507547000fde97b499bb9cb8ea48ae96ea91a8a9dc220",
   searchTracks: "b02683192a98dde7966b5e6655a79eeb62713eab703eda9902c932818dd52751",
   searchAlbums: "202cb3305e31e5a0767ba7925f28bd728cf8f8b0217e6da43909056071cd70e9",
   searchArtists: "7bf95d754fdbe32c8b161fbbe54d1ae50974900df4dce4c8f1afcbcad153224d",
@@ -629,6 +650,10 @@ const webHashes = {
 };
 const pathfinder = "https://api-partner.spotify.com/pathfinder/v2/query";
 const spclient = "https://spclient.wg.spotify.com";
+const partialWebOps = new Set(["home", "homeSection", "browseAll", "browsePage", "browseSection"]);
+const spotifyMusicPage = "0JQ5DAqbMKFSi39LMRT0Cy";
+const spotifyChartsPage = "0JQ5DAudkNjCgYMM0TZXDw";
+const isZh = () => (host.language?.() || "").toLowerCase().startsWith("zh");
 
 function requireWebSession() {
   if (!webSession()) throw fail("signIn");
@@ -664,8 +689,8 @@ async function gql(operationName, sha256Hash, variables) {
   });
   const result = await res.json().catch(() => null);
   if (!res.ok) throw new Error(`Spotify ${operationName}: ${result?.errors?.[0]?.message || res.status}`);
-  // Home can include working sections even when another resolver reports an error.
-  if (!result?.data || (operationName !== "home" && result.errors?.length)) {
+  // Home and Browse pages can include working sections even when another resolver reports an error.
+  if (!result?.data || (!partialWebOps.has(operationName) && result.errors?.length)) {
     throw new Error(`Spotify ${operationName}: ${result?.errors?.[0]?.message || "no data"}`);
   }
   return result.data;
@@ -731,7 +756,7 @@ function webPlaylistOf(p) {
   return {
     id,
     name,
-    description: webText(p.description),
+    description: cleanDescription(webText(p.description)),
     owner: webText(owner?.name) || webText(owner?.username),
     imageUrl: webText(imageOf(itemsOf(p.images)[0]?.sources)),
     trackCount: Number.isSafeInteger(trackCount) ? trackCount : undefined,
@@ -751,24 +776,59 @@ async function webAccount() {
   return { id: p.username, name: p.name || p.username, imageUrl: imageOf(p.avatar?.sources) };
 }
 
-function webHomeSection(section) {
-  const data = section?.data;
-  const title = webText(data?.title?.transformedLabel) || webText(data?.title?.translatedBaseText);
-  const out = { title, tracks: [], artists: [], albums: [], playlists: [] };
-  for (const tile of itemsOf(section?.sectionItems)) {
+const webUriId = (uri, kind) => {
+  const match = webText(uri)?.match(new RegExp(`^spotify:${kind}:([A-Za-z0-9_-]+)$`));
+  return match ? match[1] : "";
+};
+
+function webBrowseLinkOf(tile) {
+  const id = webUriId(tile?.uri, "page");
+  if (!id) return null;
+  const card = tile?.content?.data?.data?.cardRepresentation || tile?.content?.data?.cardRepresentation;
+  const title = webText(card?.title?.transformedLabel) || webText(card?.title?.translatedBaseText);
+  if (!title) return null;
+  const imageUrl = webText(imageOf(card?.artwork?.sources));
+  return { title, ...(imageUrl ? { imageUrl } : {}), page: `browse:page:${id}` };
+}
+
+function appendWebSectionItems(out, tiles) {
+  for (const tile of tiles) {
     const item = tile?.content?.data;
     try {
       const track = webTrackOf(item);
       const artist = webArtistOf(item);
       const album = webAlbumOf(item);
       const playlist = webPlaylistOf(item);
+      const link = webBrowseLinkOf(tile);
       if (track) out.tracks.push(track);
       if (artist) out.artists.push(artist);
       if (album) out.albums.push(album);
       if (playlist) out.playlists.push(playlist);
+      if (link) {
+        if (!out.links) out.links = [];
+        out.links.push(link);
+      }
     } catch {}
   }
-  return out.tracks.length || out.artists.length || out.albums.length || out.playlists.length ? out : null;
+}
+
+function sectionHasItems(s) {
+  return Boolean(s.tracks?.length || s.artists?.length || s.albums?.length || s.playlists?.length || s.links?.length);
+}
+
+function webHomeSection(section, { morePrefix } = {}) {
+  const data = section?.data;
+  const title = webText(data?.title?.transformedLabel) || webText(data?.title?.translatedBaseText);
+  const out = { title, tracks: [], artists: [], albums: [], playlists: [] };
+  const tiles = itemsOf(section?.sectionItems);
+  appendWebSectionItems(out, tiles);
+  if (!sectionHasItems(out)) return null;
+  const total = section?.sectionItems?.totalCount;
+  const sectionId = morePrefix && webUriId(section?.uri, "section");
+  if (sectionId && Number.isInteger(total) && total > tiles.length) {
+    out.morePage = `${morePrefix}${sectionId}`;
+  }
+  return out;
 }
 
 async function webHome() {
@@ -778,8 +838,130 @@ async function webHome() {
   });
   const home = data.home;
   if (!home) throw new Error("Spotify Web Player did not return a home page");
-  const sections = itemsOf(home.sectionContainer?.sections).map(webHomeSection).filter(Boolean);
+  const sections = itemsOf(home.sectionContainer?.sections)
+    .map((sec) => webHomeSection(sec, { morePrefix: "home:section:" }))
+    .filter(Boolean);
   return { title: webText(home.greeting?.transformedLabel) || "Home", sections };
+}
+
+async function webHomeSectionPage(sectionId, startOffset = 0) {
+  let offset = startOffset;
+  let title;
+  const out = { tracks: [], artists: [], albums: [], playlists: [] };
+  let morePage;
+  for (let i = 0; i < 3; i++) {
+    const data = await webQuery("homeSection", {
+      uri: `spotify:section:${sectionId}`, timeZone: "UTC", sp_t: "", sectionItemsOffset: offset, sectionItemsLimit: 50,
+      homeEndUserIntegration: "INTEGRATION_WEB_PLAYER", includeHomeChapterVideoCards: false, includeEpisodeContentRatingsV2: false,
+    });
+    const raw = data.homeSections?.sections?.[0];
+    if (!raw) {
+      if (i === 0) throw new Error("Spotify did not return this Home section");
+      break;
+    }
+    if (!title) title = webText(raw.data?.title?.transformedLabel) || webText(raw.data?.title?.translatedBaseText);
+    const page = raw.sectionItems;
+    const tiles = itemsOf(page);
+    appendWebSectionItems(out, tiles);
+    const next = webNextOffset(page, offset);
+    if (next === null) break;
+    offset = next;
+    if (i === 2) morePage = `home:section:${sectionId}:${offset}`;
+  }
+  if (!sectionHasItems(out)) throw new Error("Spotify did not return this Home section");
+  return { title: title || "Home", sections: [{ ...out, ...(morePage ? { morePage } : {}) }] };
+}
+
+async function webBrowseAll() {
+  const data = await webQuery("browseAll", {
+    browseEndUserIntegration: "INTEGRATION_WEB_PLAYER",
+    pagePagination: { offset: 0, limit: 10 },
+    sectionPagination: { offset: 0, limit: 100 },
+  });
+  const links = [];
+  const seen = new Set();
+  for (const sec of itemsOf(data.browseStart?.sections)) {
+    for (const tile of itemsOf(sec?.sectionItems)) {
+      const link = webBrowseLinkOf(tile);
+      if (link && !seen.has(link.page)) {
+        seen.add(link.page);
+        links.push(link);
+      }
+    }
+  }
+  if (!links.length) throw new Error("Spotify did not return browse categories");
+  return links;
+}
+
+async function webBrowsePage(pageId, { fallbackTitle } = {}) {
+  const data = await webQuery("browsePage", {
+    browseEndUserIntegration: "INTEGRATION_WEB_PLAYER",
+    uri: `spotify:page:${pageId}`,
+    pagePagination: { offset: 0, limit: 20 },
+    sectionPagination: { offset: 0, limit: 20 },
+  });
+  const browse = data.browse;
+  if (!browse) throw new Error("Spotify did not return this browse page");
+  const title = webText(browse.header?.title?.transformedLabel) || fallbackTitle || "Browse";
+  const sections = itemsOf(browse.sections)
+    .map((sec) => webHomeSection(sec, { morePrefix: "browse:section:" }))
+    .filter(Boolean);
+  if (!sections.length) {
+    sections.push({ empty: isZh() ? "该分类下暂无可浏览内容" : "Nothing available in this category right now" });
+  }
+  return { title, sections };
+}
+
+async function webDiscover() {
+  const [musicRes, catsRes] = await Promise.allSettled([
+    webBrowsePage(spotifyMusicPage),
+    webBrowseAll(),
+  ]);
+  if (musicRes.status === "rejected" && catsRes.status === "rejected") throw musicRes.reason;
+  const sections = [];
+  if (musicRes.status === "fulfilled") {
+    for (const sec of musicRes.value.sections) {
+      if (sec.playlists?.length || sec.albums?.length || sec.tracks?.length || sec.artists?.length) {
+        sections.push({ ...sec, links: undefined });
+      }
+    }
+  }
+  if (catsRes.status === "fulfilled" && catsRes.value.length) {
+    sections.push({ title: isZh() ? "浏览分类" : "Browse Categories", links: catsRes.value });
+  }
+  return { title: isZh() ? "发现歌单" : "Discover", sections };
+}
+
+async function webBrowseSection(sectionId, startOffset = 0) {
+  const limit = 50;
+  let offset = startOffset;
+  let title;
+  const out = { tracks: [], artists: [], albums: [], playlists: [] };
+  let morePage;
+  for (let i = 0; i < 3; i++) {
+    const data = await webQuery("browseSection", {
+      browseEndUserIntegration: "INTEGRATION_WEB_PLAYER",
+      uri: `spotify:section:${sectionId}`,
+      pagination: { offset, limit },
+    });
+    const sec = data.browseSection;
+    if (!sec) {
+      if (i === 0) throw new Error("Spotify did not return this browse section");
+      break;
+    }
+    if (!title) title = webText(sec.data?.title?.transformedLabel) || webText(sec.data?.title?.translatedBaseText);
+    const page = sec.sectionItems;
+    const tiles = itemsOf(page);
+    appendWebSectionItems(out, tiles);
+    const next = webNextOffset(page, offset);
+    if (next === null) break;
+    offset = next;
+    if (i === 2) morePage = `browse:section:${sectionId}:${offset}`;
+  }
+  const section = sectionHasItems(out)
+    ? { ...out, ...(morePage ? { morePage } : {}) }
+    : { empty: isZh() ? "该列表暂无内容" : "Nothing available in this list right now" };
+  return { title: title || (isZh() ? "歌单列表" : "Browse"), sections: [section] };
 }
 
 const webSearchKinds = {
@@ -846,10 +1028,10 @@ async function webPlaylist(id) {
   if (!playlist) throw new Error(first?.message || "Spotify playlist could not be found");
   const tracks = [];
   let page = first.content;
-  for (let offset = 0; ; ) {
+  for (let offset = 0, i = 0; i < 40; i++) {
     tracks.push(...itemsOf(page).map((item) => webTrackOf(webPlaylistItem(item))).filter(Boolean));
     offset = webNextOffset(page, offset);
-    if (offset === null) break;
+    if (offset === null || i === 39) break;
     page = (await webQuery("fetchPlaylistContents", { ...variables, offset })).playlistV2?.content;
   }
   return { ...playlist, tracks };
@@ -926,8 +1108,7 @@ async function webSavePlaylist(id, on) {
 }
 
 function needsClientId() {
-  const zh = (host.language?.() || "").toLowerCase().startsWith("zh");
-  throw fail("unsupported", zh ? "此操作需在插件设置中填写 Spotify Client ID" :
+  throw fail("unsupported", isZh() ? "此操作需在插件设置中填写 Spotify Client ID" :
     "This operation requires a Spotify Client ID in plugin settings");
 }
 
@@ -938,8 +1119,8 @@ async function recentTracks() {
   return unique(r.items.map((i) => trackOf(i.track)).filter(Boolean));
 }
 
-// Spotify gives apps like this one no editorial or personalized shelves, so
-// Home is made of the listener's own history and library.
+// Spotify's public Web API gives no editorial shelves, so Web API Home combines
+// the listener's own history/library with public Web Player playlist shelves.
 export async function home() {
   if (webMode()) return webHome();
   if (!session()) throw fail("signIn");
@@ -954,10 +1135,24 @@ export async function home() {
     call("GET", "/me/albums", { query: { limit: 20 } }).then((page) => ({
       title: "Saved Albums", albums: itemsOf(page).map((i) => albumOf(i?.album)).filter(Boolean),
     })),
+    webHome().then((h) => h.sections.filter((s) => s.playlists?.length)),
   ]);
-  if (results.every((r) => r.status === "rejected")) throw results[0].reason;
-  const sections = results.filter((r) => r.status === "fulfilled").map((r) => r.value);
-  return { title: "Home", sections: sections.filter((s) => (s.tracks || s.artists || s.albums).length) };
+  const apiResults = results.slice(0, 4);
+  if (apiResults.every((r) => r.status === "rejected")) throw apiResults[0].reason;
+  const sections = results.filter((r) => r.status === "fulfilled").flatMap((r) => r.value);
+  return { title: "Home", sections: sections.filter(sectionHasItems) };
+}
+
+export async function browse({ page }) {
+  if (page === "discover") return webDiscover();
+  if (page === "charts") return webBrowsePage(spotifyChartsPage, { fallbackTitle: isZh() ? "排行榜" : "Charts" });
+  let match = typeof page === "string" && page.match(/^browse:page:([A-Za-z0-9_-]+)$/);
+  if (match) return webBrowsePage(match[1]);
+  match = typeof page === "string" && page.match(/^browse:section:([A-Za-z0-9_-]+)(?::(\d+))?$/);
+  if (match) return webBrowseSection(match[1], match[2] ? Number(match[2]) : 0);
+  match = typeof page === "string" && page.match(/^home:section:([A-Za-z0-9_-]+)(?::(\d+))?$/);
+  if (match) return webHomeSectionPage(match[1], match[2] ? Number(match[2]) : 0);
+  throw fail("unsupported", "Unknown Spotify browse page");
 }
 
 export async function recent() {
@@ -1040,6 +1235,15 @@ export async function playlist({ id }) {
     }
   } catch (e) {
     if (e.status !== 403 && e.status !== 404) throw e;
+    try {
+      const web = await webPlaylist(id);
+      return {
+        ...web,
+        mine: header.mine ?? web.mine,
+        saved: header.saved ?? web.saved,
+        trackCount: web.trackCount ?? header.trackCount ?? web.tracks.length,
+      };
+    } catch {}
     const notice = e.status === 403 ? "Spotify denied this app access to the playlist." :
       "Spotify did not make these playlist items available through the Web API. This can happen with Spotify editorial playlists.";
     header.description = [header.description, notice].filter(Boolean).join("\n\n");

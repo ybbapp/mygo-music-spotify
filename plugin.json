@@ -51,5 +51,13 @@
       "help": "Enter a model ID or choose one from the server list.",
       "type": "combobox"
     }
+  ],
+  "navigation": [
+    { "builtin": "home" },
+    { "title": "Discover", "page": "discover", "icon": "star" },
+    { "title": "Charts", "page": "charts", "icon": "chart" },
+    { "builtin": "liked" },
+    { "builtin": "savedAlbums" },
+    { "builtin": "shows" }
   ]
 }

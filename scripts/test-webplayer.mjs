@@ -496,3 +496,169 @@ test("anonymous lyrics use LRCLIB and metadata failures return an empty result",
   assert.deepEqual(await plugin.lyrics({ id: "missing" }), {});
   assert.equal(requests.some(({ url }) => url.pathname.startsWith("/color-lyrics")), false);
 });
+
+const browseCard = (id, title, image = "cat.jpg") => ({
+  uri: `spotify:page:${id}`,
+  content: {
+    __typename: "BrowseSectionContainerWrapper",
+    data: {
+      __typename: "BrowseSectionContainer",
+      data: { cardRepresentation: { title: { transformedLabel: title }, artwork: { sources: [{ url: image }] } } },
+    },
+  },
+});
+const tile = (item) => ({ content: wrap(item) });
+
+test("browse supports Discover, Charts, category drill-down, See All pagination, and HTML description cleanup", async (t) => {
+  const dirtyPlaylist = {
+    ...playlist,
+    description: 'Chill &amp; study <a href="https://example.test">click here</a> &#39;26',
+  };
+  const { plugin } = await setup(t, {
+    language: "zh-CN",
+    route({ body }) {
+      switch (body?.operationName) {
+        case "browseAll":
+          return response({ browseStart: { sections: page([{ sectionItems: page([
+            browseCard("pop123", "Pop", "pop.jpg"),
+            browseCard("pop123", "Pop Duplicate", "pop.jpg"),
+            { uri: "spotify:xlink:live1", content: { data: { data: { cardRepresentation: { title: { transformedLabel: "Live" } } } } } },
+            browseCard("empty1", "Empty Category"),
+          ]) }]) } });
+        case "browsePage":
+          if (body.variables.uri === "spotify:page:0JQ5DAqbMKFSi39LMRT0Cy") {
+            return response({ browse: {
+              header: { title: { transformedLabel: "Music" } },
+              sections: page([
+                { uri: "spotify:section:ed1", data: { title: { transformedLabel: "Playlists from our Editors" } }, sectionItems: page([tile(dirtyPlaylist)], 60) },
+                { uri: "spotify:section:sublinks", data: { title: { transformedLabel: "Browse all" } }, sectionItems: page([browseCard("pop123", "Pop")]) },
+              ]),
+            } });
+          }
+          if (body.variables.uri === "spotify:page:0JQ5DAudkNjCgYMM0TZXDw") {
+            return response({ browse: {
+              header: { title: { transformedLabel: "Charts" } },
+              sections: page([
+                { uri: "spotify:section:charts1", data: { title: { transformedLabel: "Featured Charts" } }, sectionItems: page([tile(playlist)], 1) },
+              ]),
+            } });
+          }
+          if (body.variables.uri === "spotify:page:pop123") {
+            return response({ browse: {
+              header: { title: { transformedLabel: "Pop" } },
+              sections: page([
+                { uri: "spotify:section:popsec", data: { title: { transformedLabel: "Popular Pop Playlists" } }, sectionItems: page([tile(playlist), browseCard("subpop", "Indie Pop")], 5) },
+              ]),
+            } });
+          }
+          return response({ browse: { header: { title: { transformedLabel: "Empty Category" } }, sections: page([]) } });
+        case "browseSection": {
+          const offset = body.variables.pagination.offset;
+          const id = `pl${offset}`;
+          return response({ browseSection: {
+            data: { title: { transformedLabel: "Popular Pop Playlists" } },
+            sectionItems: page([tile({ ...playlist, uri: `spotify:playlist:${id}`, name: `List ${offset}` })], 5),
+          } });
+        }
+        case "home":
+          return response({ home: {
+            greeting: { transformedLabel: "Good evening" },
+            sectionContainer: { sections: page([
+              { uri: "spotify:section:radio1", data: { title: { transformedLabel: "Popular radio" } }, sectionItems: page([tile(playlist)], 4) },
+            ]) },
+          } });
+        case "homeSection": {
+          const offset = body.variables.sectionItemsOffset;
+          return response({ homeSections: { sections: [{
+            data: { title: { transformedLabel: "Popular radio" } },
+            sectionItems: page([tile({ ...playlist, uri: `spotify:playlist:r${offset}`, name: `Radio ${offset}` })], 2),
+          }] } });
+        }
+      }
+    },
+  });
+
+  const discover = await plugin.browse({ page: "discover" });
+  assert.equal(discover.title, "发现歌单");
+  assert.deepEqual(discover.sections.map((s) => s.title), ["Playlists from our Editors", "浏览分类"]);
+  assert.equal(discover.sections[0].playlists[0].description, "Chill & study click here '26");
+  assert.equal(discover.sections[0].morePage, "browse:section:ed1");
+  assert.deepEqual(discover.sections[1].links.map((l) => l.page), ["browse:page:pop123", "browse:page:empty1"]);
+
+  const charts = await plugin.browse({ page: "charts" });
+  assert.equal(charts.title, "Charts");
+  assert.equal(charts.sections[0].playlists[0].id, "list1");
+
+  const pop = await plugin.browse({ page: "browse:page:pop123" });
+  assert.equal(pop.title, "Pop");
+  assert.equal(pop.sections[0].morePage, "browse:section:popsec");
+  assert.equal(pop.sections[0].links[0].page, "browse:page:subpop");
+
+  const emptyCat = await plugin.browse({ page: "browse:page:empty1" });
+  assert.equal(emptyCat.sections.length, 1);
+  assert.ok(emptyCat.sections[0].empty);
+
+  const expanded = await plugin.browse({ page: "browse:section:popsec" });
+  assert.equal(expanded.title, "Popular Pop Playlists");
+  assert.deepEqual(expanded.sections[0].playlists.map((p) => p.id), ["pl0", "pl1", "pl2"]);
+  assert.equal(expanded.sections[0].morePage, "browse:section:popsec:3");
+
+  const home = await plugin.home();
+  assert.equal(home.sections[0].morePage, "home:section:radio1");
+  const homeMore = await plugin.browse({ page: "home:section:radio1" });
+  assert.equal(homeMore.title, "Popular radio");
+  assert.deepEqual(homeMore.sections[0].playlists.map((p) => p.id), ["r0", "r1"]);
+
+  await assert.rejects(plugin.browse({ page: "invalid:page" }), (e) => e.code === "unsupported");
+});
+
+test("Web API mode falls back to Web Player for 404/403 editorial playlists and enriches Home with playlist shelves", async (t) => {
+  const { plugin } = await setup(t, {
+    settings: { clientId: "official" }, stored: { session: spotifyAPI },
+    route({ url, body }) {
+      if (url.pathname === "/v1/me/top/tracks") return json(page([apiTrack]));
+      if (url.pathname.startsWith("/v1/playlists/editorial1")) return json({ error: { message: "Not found" } }, 404);
+      if (url.pathname.startsWith("/v1/")) return json({}, 429);
+      if (body?.operationName === "home") {
+        return response({ home: {
+          greeting: { transformedLabel: "Home" },
+          sectionContainer: { sections: page([
+            { uri: "spotify:section:songs", data: { title: { transformedLabel: "Trending songs" } }, sectionItems: page([tile(song)], 1) },
+            { uri: "spotify:section:charts", data: { title: { transformedLabel: "Featured Charts" } }, sectionItems: page([tile(playlist)], 1) },
+          ]) },
+        } });
+      }
+      if (body?.operationName === "fetchPlaylist") {
+        return response({ playlistV2: {
+          ...playlist, uri: "spotify:playlist:editorial1", name: "Today's Top Hits",
+          content: page([{ itemV2: wrap(song) }], 1),
+        } });
+      }
+    },
+  });
+
+  const home = await plugin.home();
+  assert.deepEqual(home.sections.map((s) => s.title), ["Your Top Tracks", "Featured Charts"]);
+  assert.equal(home.sections[1].playlists[0].id, "list1");
+
+  const pl = await plugin.playlist({ id: "editorial1" });
+  assert.equal(pl.id, "editorial1");
+  assert.equal(pl.name, "Today's Top Hits");
+  assert.deepEqual(pl.tracks.map((tr) => tr.id), ["song1"]);
+});
+
+test("Web API Home still rejects when all Web API shelves fail even if public discovery succeeds", async (t) => {
+  const { plugin } = await setup(t, {
+    settings: { clientId: "official" }, stored: { session: spotifyAPI },
+    route({ url, body }) {
+      if (body?.operationName === "home") {
+        return response({ home: {
+          greeting: { transformedLabel: "Home" },
+          sectionContainer: { sections: page([section("Featured Charts", playlist)]) },
+        } });
+      }
+      if (url.pathname.startsWith("/v1/")) return json({ error: { message: "Service unavailable" } }, 503);
+    },
+  });
+  await assert.rejects(plugin.home(), /Service unavailable/);
+});
