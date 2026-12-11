@@ -667,13 +667,215 @@ async function lrclibChinese(t) {
   return "";
 }
 
+const modelCatalogURL = "https://models.dev/api.json";
+const modelCatalogKey = "ai-model-catalog:v1";
+const modelCatalogTTL = 24 * 60 * 60 * 1000;
+const modelProviderPrefix = /^(openai|anthropic|google|deepseek|mistral|meta-llama|x-ai|qwen|openrouter|models)\//i;
+let modelCatalog;
+let modelCatalogRequest;
+
+function aiBaseURL() {
+  return ((host.setting("aiBaseUrl") || "").trim() || "https://api.openai.com/v1").replace(/\/+$/, "");
+}
+
+export async function settingOptions({ key }) {
+  if (key !== "aiModel") return [];
+  const base = aiBaseURL();
+  const apiKey = host.setting("aiApiKey") || "";
+  const headers = apiKey ? { authorization: `Bearer ${apiKey}` } : {};
+  const models = parseModelList(await modelJSON(`${base}/models`, headers, 10000, "AI model list"));
+  if (!models.length) return [];
+
+  const catalog = await loadModelCatalog();
+  const hostname = modelHostname(base);
+  return models.map(({ id, owner, name }) => {
+    const model = catalog && matchCatalogModel(catalog, id, owner, hostname);
+    return {
+      value: id,
+      label: model?.name || name || id,
+      detail: model?.detail || owner,
+    };
+  });
+}
+
+async function modelJSON(url, headers, timeout, label) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  try {
+    let response;
+    try {
+      response = await fetch(url, { headers, signal: controller.signal });
+    } catch {
+      throw new Error(`Could not reach the ${label}. Check the server address and connection.`);
+    }
+    if (!response.ok) {
+      const hint = response.status === 401 || response.status === 403 ? " Check the AI API key." : "";
+      throw new Error(`${label} returned HTTP ${response.status}.${hint}`);
+    }
+    try {
+      return await response.json();
+    } catch {
+      throw new Error(`${label} did not return valid JSON.`);
+    }
+  } catch (err) {
+    if (controller.signal.aborted) throw new Error(`${label} timed out.`);
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function parseModelList(data) {
+  const rows = Array.isArray(data) ? data : Array.isArray(data?.data) ? data.data : data?.models;
+  if (!Array.isArray(rows)) throw new Error("The AI model list did not contain an array of models.");
+  const models = new Map();
+  for (const row of rows) {
+    const id = typeof row === "string" ? row : row?.id;
+    if (typeof id !== "string" || !id.trim()) continue;
+    const previous = models.get(id);
+    models.set(id, {
+      id,
+      owner: previous?.owner || (typeof row.owned_by === "string" ? row.owned_by : ""),
+      name: previous?.name || (typeof row.name === "string" ? row.name : ""),
+    });
+  }
+  if (rows.length && !models.size) throw new Error("The AI model list contained no model IDs.");
+  return [...models.values()].sort((a, b) => a.id.localeCompare(b.id, "en") || (a.id < b.id ? -1 : 1));
+}
+
+function loadModelCatalog() {
+  if (modelCatalog?.expires > Date.now()) return modelCatalog.index;
+  modelCatalogRequest ||= refreshModelCatalog().finally(() => { modelCatalogRequest = null; });
+  return modelCatalogRequest;
+}
+
+async function refreshModelCatalog() {
+  try {
+    const saved = host.storage.get(modelCatalogKey);
+    if (saved?.expires > Date.now() && Array.isArray(saved.providers)) {
+      modelCatalog = { expires: saved.expires, index: indexModelCatalog(saved.providers) };
+      return modelCatalog.index;
+    }
+  } catch {}
+  try {
+    const data = await modelJSON(modelCatalogURL, {}, 7000, "models.dev catalog");
+    const providers = compactModelCatalog(data);
+    if (!providers.length) return null;
+    const expires = Date.now() + modelCatalogTTL;
+    modelCatalog = { expires, index: indexModelCatalog(providers) };
+    try {
+      host.storage.set(modelCatalogKey, { expires, providers });
+    } catch {}
+    return modelCatalog.index;
+  } catch {
+    // Retry on a later refresh. The endpoint's own IDs are already available.
+    return null;
+  }
+}
+
+function compactModelCatalog(data) {
+  const providers = [];
+  for (const [key, provider] of Object.entries(data || {})) {
+    if (!provider?.models) continue;
+    const id = provider.id || key;
+    const models = [];
+    for (const [modelKey, model] of Object.entries(provider.models)) {
+      if (!model || typeof model !== "object") continue;
+      const parts = [];
+      for (const [count, suffix] of [[model.limit?.context, "ctx"], [model.limit?.output, "out"]]) {
+        if (count > 0) {
+          const size = count >= 1000 ? `${Math.round(count / 100) / 10}K` : String(count);
+          parts.push(`${size} ${suffix}`);
+        }
+      }
+      if (Number.isFinite(model.cost?.input) && Number.isFinite(model.cost?.output)) {
+        parts.push(`$${model.cost.input}/$${model.cost.output} per 1M (${provider.name || id})`);
+      }
+      models.push({ id: model.id || modelKey, name: model.name, detail: parts.join(" · ") });
+    }
+    providers.push({ id, hostname: modelHostname(provider.api), models });
+  }
+  return providers;
+}
+
+function modelHostname(url) {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return "";
+  }
+}
+
+function stripModelProvider(id) {
+  let prefix;
+  while ((prefix = id.match(modelProviderPrefix))) id = id.slice(prefix[0].length);
+  return id;
+}
+
+function normalizeModelID(id) {
+  return stripModelProvider(id).toLowerCase().replace(/[._ -]+/g, "-")
+    .replace(/(?::(?:free|paid|latest)|@(?:latest|\d{8}|\d{4}-\d{2}-\d{2}))$/, "")
+    .replace(/-(?:\d{4}-\d{2}-\d{2}|\d{8}|latest)$/, "");
+}
+
+function indexModelCatalog(providers) {
+  const exact = new Map();
+  const stripped = new Map();
+  const normalized = new Map();
+  function add(index, key, model) {
+    if (!key) return;
+    if (!index.has(key)) index.set(key, []);
+    index.get(key).push(model);
+  }
+  for (const { id: provider, hostname, models } of providers) {
+    for (const model of models) {
+      const entry = { ...model, provider, hostname };
+      add(exact, entry.id, entry);
+      add(stripped, stripModelProvider(entry.id), entry);
+      add(normalized, normalizeModelID(entry.id), entry);
+    }
+  }
+  return { exact, stripped, normalized };
+}
+
+function matchCatalogModel(index, id, owner, hostname) {
+  const matches = index.exact.get(id) || index.stripped.get(stripModelProvider(id)) ||
+    index.normalized.get(normalizeModelID(id));
+  if (!matches) return undefined;
+  const prefix = id.match(modelProviderPrefix)?.[1].toLowerCase();
+  function score(model) {
+    let score = 0;
+    if (hostname && hostname === model.hostname) score += 8;
+    if (hostname.split(".").includes(model.provider)) score += 4;
+    if (owner.toLowerCase() === model.provider) score += 2;
+    if (prefix === model.provider) score++;
+    return score;
+  }
+  // A tie across providers has no reliable pricing source. Use the metadata
+  // only when all tied candidates present the same name and details.
+  let best;
+  let bestScore = -1;
+  let ambiguous = false;
+  for (const model of matches) {
+    const rank = score(model);
+    if (rank > bestScore) {
+      best = model;
+      bestScore = rank;
+      ambiguous = false;
+    } else if (rank === bestScore && (model.name !== best.name || model.detail !== best.detail)) {
+      ambiguous = true;
+    }
+  }
+  return ambiguous ? undefined : best;
+}
+
 const aiBudgetMs = 20000;
 const aiBatchMs = 25000;
 const aiBatchLines = 100;
 
 async function aiTranslation(id, lang, lrc) {
   if (host.setting("aiTranslate") !== "true") return "";
-  const base = (host.setting("aiBaseUrl") || "https://api.openai.com/v1").replace(/\/+$/, "");
+  const base = aiBaseURL();
   const key = host.setting("aiApiKey") || "";
   const model = (host.setting("aiModel") || "").trim();
   if (!key || !model) return "";

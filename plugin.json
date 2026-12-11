@@ -36,8 +36,8 @@
     {
       "key": "aiModel",
       "label": "AI Model",
-      "help": "The model name used by that Responses API.",
-      "type": "text"
+      "help": "Enter a model ID used by that Responses API, or choose one from the server list.",
+      "type": "combobox"
     }
   ]
 }
