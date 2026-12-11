@@ -8,13 +8,27 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 type persistedState struct {
-	DeviceID    string `json:"device_id,omitempty"`
-	ClientToken string `json:"client_token,omitempty"`
-	Username    string `json:"username,omitempty"`
-	Credentials []byte `json:"credentials,omitempty"`
+	DeviceID             string `json:"device_id,omitempty"`
+	ClientToken          string `json:"client_token,omitempty"`
+	ClientTokenRefreshAt int64  `json:"client_token_refresh_at,omitempty"`
+	ClientTokenExpiresAt int64  `json:"client_token_expires_at,omitempty"`
+	Username             string `json:"username,omitempty"`
+	Credentials          []byte `json:"credentials,omitempty"`
+}
+
+func (s *persistedState) clientTokenNeedsRefresh(now time.Time) bool {
+	return s.ClientToken == "" || now.Unix() >= s.ClientTokenExpiresAt ||
+		(s.ClientTokenRefreshAt > 0 && now.Unix() >= s.ClientTokenRefreshAt)
+}
+
+func (s *persistedState) clearClientToken() {
+	s.ClientToken = ""
+	s.ClientTokenRefreshAt = 0
+	s.ClientTokenExpiresAt = 0
 }
 
 func statePath(dir string) string {

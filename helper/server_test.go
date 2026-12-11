@@ -89,7 +89,7 @@ func TestServeStreamUsesSharedJob(t *testing.T) {
 	job, base := newTestJob(t, []byte("ID3audio"))
 	job.typ = "mp3"
 	manager := &sessionManager{
-		state:   &persistedState{},
+		state:   testCachedState(),
 		session: &spotifySession{},
 		auth:    authStatus{State: "signed_in"},
 	}

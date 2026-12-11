@@ -183,7 +183,8 @@ export async function signIn() {
   // when the listener first plays. It must not make Web API sign-in fail.
   const who = await account();
   try {
-    const status = await startHelper();
+    let status = await startHelper();
+    if (!status.ready && ["error", "signed_out"].includes(status.auth?.state)) status = await restartAudio();
     if (!status.ready && status.auth?.state === "login_required") promptAudioAuth(status.auth);
   } catch {}
   return who;
@@ -771,10 +772,10 @@ function helperURL(path) {
   return `http://127.0.0.1:${helperPort}${path}`;
 }
 
-async function helperHealth(timeout = 900) {
+async function helperHealth(timeout = 900, path = "/health", options) {
   try {
     const res = await Promise.race([
-      fetch(helperURL("/health")),
+      fetch(helperURL(path), options),
       sleep(timeout).then(() => {
         throw new Error("audio helper did not answer");
       }),
@@ -784,6 +785,12 @@ async function helperHealth(timeout = 900) {
   } catch {
     return null;
   }
+}
+
+async function restartAudio() {
+  const status = await helperHealth(900, "/auth/start", { method: "POST" });
+  if (!status) throw fail("unavailable", "Spotify audio helper did not answer the reconnect request");
+  return status;
 }
 
 function helperCandidates() {
@@ -900,18 +907,13 @@ async function waitForAudio(status) {
   for (let i = 0; i < 96; i++) {
     if (status?.ready) return status;
     const auth = status?.auth || {};
-    if (auth.state === "error") {
+    if (auth.state === "error" || auth.state === "signed_out") {
       if (!restarted) {
         restarted = true;
-        try {
-          await fetch(helperURL("/auth/start?new=1"), { method: "POST" });
-        } catch {}
-        await sleep(500);
-        status = await helperHealth(500);
-        if (!status) throw fail("unavailable", "Spotify audio helper stopped unexpectedly");
+        status = await restartAudio();
         continue;
       }
-      throw fail("unsupported", auth.error || "Spotify audio failed to start");
+      throw fail("unavailable", auth.error || "Spotify audio failed to start");
     }
     if (auth.state === "login_required" && !prompted) {
       prompted = true;
