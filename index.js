@@ -252,7 +252,7 @@ export async function account() {
   }
   checkAuth(generation);
   host.storage.set("me", me.id);
-  return { id: me.id, name: me.display_name || me.id, imageUrl: imageOf(me.images) };
+  return { id: me.id, name: me.display_name || me.id, imageUrl: imageOf(me.images), page: "me" };
 }
 
 // Web Player auth is independent of the PKCE session. Anonymous tokens stay in memory.
@@ -653,7 +653,58 @@ const spclient = "https://spclient.wg.spotify.com";
 const partialWebOps = new Set(["home", "homeSection", "browseAll", "browsePage", "browseSection"]);
 const spotifyMusicPage = "0JQ5DAqbMKFSi39LMRT0Cy";
 const spotifyChartsPage = "0JQ5DAudkNjCgYMM0TZXDw";
+const spotifyNewReleasesPage = "0JQ5DAqbMKFGaKcChsSgUO";
+const spotifyMadeForYouPage = "0JQ5DAt0tbjZptfcdMSKl3";
 const isZh = () => (host.language?.() || "").toLowerCase().startsWith("zh");
+const zhStrings = {
+  Home: "发现音乐",
+  "Recently Played": "最近播放",
+  "Your recent Spotify listening history": "你的 Spotify 近期收听记录",
+  "Trending Songs": "热门单曲",
+  "Popular on Spotify right now": "Spotify 正在热播",
+  "Editor's Picks": "编辑精选歌单",
+  "Featured Charts": "精选榜单",
+  "Popular Radio": "热门电台歌单",
+  "Explore & My Music": "快捷探索",
+  "Your Top Tracks": "最常收听",
+  "Your most played songs": "近期与长期单曲排行",
+  "Your Top Artists": "常听艺人",
+  "Artists you listen to most": "你最常听的艺人",
+  "New Releases": "新歌速递",
+  "Fresh albums and weekly picks": "最新专辑与每周精选歌单",
+  Charts: "排行榜",
+  "Global & regional Top 50": "全球与地区热门榜单",
+  "Browse Playlists": "分类歌单",
+  "Moods, genres & curated playlists": "按曲风与场景发现歌单",
+  "Made For You": "为你推荐",
+  "Personalized mixes and playlists": "专属每日推荐与混合歌单",
+  "Saved Albums": "收藏的专辑",
+  "Popular Albums": "热门专辑",
+  "Popular Artists": "热门艺人",
+  "Music & Moods": "热门曲风与场景",
+  "More Categories": "更多分类",
+  "Recent Favorites": "近期最常收听",
+  "Long-Term Favorites": "长期最常收听",
+  "My Playlists": "我的歌单",
+  "My Profile": "我的主页",
+  "Nothing available in this category right now": "该分类下暂无可浏览内容",
+  "Nothing available in this list right now": "该列表暂无内容",
+  "No recent tracks yet": "暂无最近播放记录",
+  "Personal listening stats require a Spotify Client ID in plugin settings.": "在插件设置中填写 Spotify Client ID 并登录后可查看个人听歌排行。",
+  "Playlists from our Editors": "编辑精选歌单",
+  "Popular radio": "热门电台歌单",
+  "Popular artists": "热门艺人",
+  "Popular albums and singles": "热门专辑与单曲",
+  "Trending songs": "热门单曲",
+  "Hand-picked new releases": "精选新专",
+  "New music you need to hear this week": "本周新歌歌单",
+  "Weekly Song Charts": "每周单曲榜",
+  "Daily Song Charts": "每日单曲榜",
+  "Now available": "最新上线",
+  "Popular EQUAL playlists": "EQUAL 精选歌单",
+  "Stories from our Editors": "编辑故事歌单",
+};
+const t = (text) => (isZh() && Object.hasOwn(zhStrings, text) ? zhStrings[text] : text);
 
 function requireWebSession() {
   if (!webSession()) throw fail("signIn");
@@ -773,7 +824,7 @@ async function webAccount() {
   if (!p?.username) throw new Error("Spotify Web Player did not return an account profile");
   if (cookie !== webSession()) throw fail("signIn", sessionEnded);
   host.storage.set(webMeKey, p.username);
-  return { id: p.username, name: p.name || p.username, imageUrl: imageOf(p.avatar?.sources) };
+  return { id: p.username, name: p.name || p.username, imageUrl: imageOf(p.avatar?.sources), page: "me" };
 }
 
 const webUriId = (uri, kind) => {
@@ -818,7 +869,8 @@ function sectionHasItems(s) {
 
 function webHomeSection(section, { morePrefix } = {}) {
   const data = section?.data;
-  const title = webText(data?.title?.transformedLabel) || webText(data?.title?.translatedBaseText);
+  const rawTitle = webText(data?.title?.transformedLabel) || webText(data?.title?.translatedBaseText);
+  const title = rawTitle ? t(rawTitle) : undefined;
   const out = { title, tracks: [], artists: [], albums: [], playlists: [] };
   const tiles = itemsOf(section?.sectionItems);
   appendWebSectionItems(out, tiles);
@@ -831,7 +883,7 @@ function webHomeSection(section, { morePrefix } = {}) {
   return out;
 }
 
-async function webHome() {
+async function webHomeRaw() {
   const data = await webQuery("home", {
     timeZone: "UTC", sp_t: "", facet: "", sectionItemsLimit: 10,
     homeEndUserIntegration: "INTEGRATION_WEB_PLAYER", includeHomeChapterVideoCards: false, includeEpisodeContentRatingsV2: false,
@@ -841,7 +893,131 @@ async function webHome() {
   const sections = itemsOf(home.sectionContainer?.sections)
     .map((sec) => webHomeSection(sec, { morePrefix: "home:section:" }))
     .filter(Boolean);
-  return { title: webText(home.greeting?.transformedLabel) || "Home", sections };
+  return { title: webText(home.greeting?.transformedLabel) || t("Home"), sections };
+}
+
+function sectionKey(sec) {
+  const title = (sec.title || "").trim().toLowerCase();
+  const firstPl = sec.playlists?.[0]?.id || "";
+  return title || firstPl;
+}
+
+function capShelf(sec, maxItems = 10) {
+  const out = { ...sec };
+  if (out.playlists?.length > maxItems) out.playlists = out.playlists.slice(0, maxItems);
+  if (out.albums?.length > maxItems) out.albums = out.albums.slice(0, maxItems);
+  if (out.artists?.length > maxItems) out.artists = out.artists.slice(0, maxItems);
+  return out;
+}
+
+function firstCover(...lists) {
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      const url = item?.imageUrl || item?.album?.imageUrl;
+      if (url) return url;
+    }
+  }
+  return undefined;
+}
+
+const isNonMusicCategory = (title) =>
+  /podcast|audiobook|fiction|mystery|thriller|biography|memoir|self-help|true crime|comedy|business|educational|history|news|science|society|sports|stories|health & fitness|religion|arts & entertainment|documentary/i.test(title);
+
+const musicCategoryOrder = [
+  /^pop$/i, /^charts$/i, /^new releases$/i, /^made for you$/i, /^mood$/i, /^chill$/i, /^focus$/i,
+  /^rock$/i, /^hip-hop$/i, /^indie$/i, /^r&b$/i, /^k-pop$/i, /^j-pop$/i, /^anime$/i,
+  /^mandopop$/i, /^cantopop$/i, /^dance|electronic/i, /^jazz$/i, /^classical$/i,
+  /^workout$/i, /^sleep$/i, /^party$/i, /^acoustic$/i, /^metal$/i, /^soul$/i,
+  /^country$/i, /^latin$/i, /^folk/i, /^gaming$/i, /^trending$/i, /^love$/i, /^decades$/i,
+];
+
+function sortMusicCategories(links) {
+  const music = [];
+  const other = [];
+  for (const link of links) {
+    if (isNonMusicCategory(link.title)) other.push(link);
+    else music.push(link);
+  }
+  const rank = (title) => {
+    const idx = musicCategoryOrder.findIndex((re) => re.test(title));
+    return idx === -1 ? musicCategoryOrder.length : idx;
+  };
+  music.sort((a, b) => rank(a.title) - rank(b.title));
+  return { music, other };
+}
+
+async function webHome() {
+  const [homeRes, musicRes] = await Promise.allSettled([
+    webHomeRaw(),
+    webBrowsePage(spotifyMusicPage),
+  ]);
+  if (homeRes.status === "rejected") throw homeRes.reason;
+  const raw = homeRes.value;
+  if (!raw.sections.length && musicRes.status !== "fulfilled") return raw;
+
+  const musicSections = musicRes.status === "fulfilled" ? musicRes.value.sections : [];
+  const sections = [];
+  const seen = new Set();
+  const pushUnique = (sec) => {
+    const key = sectionKey(sec);
+    if (key && seen.has(key)) return;
+    if (key) seen.add(key);
+    sections.push(sec);
+  };
+
+  // 1. Hero featureCard (Section 0 tracks only, never dump raw track tables below).
+  const trackShelves = raw.sections.filter((s) => s.tracks?.length);
+  const cardShelves = raw.sections.filter((s) => !s.tracks?.length);
+  if (trackShelves.length) {
+    const hero = trackShelves[0];
+    pushUnique({
+      ...hero,
+      pageTitle: hero.title,
+      subtitle: hero.subtitle || (hero.playlists?.length ? undefined : t("Popular on Spotify right now")),
+    });
+  }
+
+  // 2. Playlist shelves first: personalized/home playlists, then editorial picks.
+  const homePlaylistShelves = cardShelves.filter((s) => s.playlists?.length);
+  const editorialShelves = musicSections.filter((s) => s.playlists?.length);
+  const homeRadio = homePlaylistShelves.filter((s) => !/chart|榜单|排行/i.test(s.title || ""));
+  const homeCharts = homePlaylistShelves.filter((s) => /chart|榜单|排行/i.test(s.title || ""));
+
+  // Prefer rich multi-card editorial shelves (>= 4 playlists) on Home so there are no lonely 1-card rows.
+  const richEditorial = editorialShelves.filter((s) => s.playlists.length >= 4);
+  for (const sec of (richEditorial.length ? richEditorial : editorialShelves).slice(0, 2)) pushUnique(capShelf(sec, 10));
+  for (const sec of homeCharts) pushUnique({ ...capShelf(sec, 10), morePage: "charts" });
+  for (const sec of homeRadio) pushUnique(capShelf(sec, 10));
+
+  // 3. Quick-explore cards (only when real catalog shelves exist).
+  const hasPlaylists = sections.some((s) => s.playlists?.length) || editorialShelves.length > 0;
+  if (hasPlaylists && (musicSections.length > 0 || homePlaylistShelves.length > 0)) {
+    const newRelAlbums = musicSections.find((s) => s.albums?.length)?.albums || [];
+    const chartPls = homeCharts[0]?.playlists || editorialShelves.find((s) => /chart|榜单|排行/i.test(s.title || ""))?.playlists || [];
+    const edPls = editorialShelves[0]?.playlists || homePlaylistShelves[0]?.playlists || [];
+    const quickLinks = [
+      { title: t("Browse Playlists"), subtitle: t("Moods, genres & curated playlists"), imageUrl: firstCover(edPls), page: "categories" },
+      { title: t("Charts"), subtitle: t("Global & regional Top 50"), imageUrl: firstCover(chartPls, edPls), page: "charts" },
+      { title: t("New Releases"), subtitle: t("Fresh albums and weekly picks"), imageUrl: firstCover(newRelAlbums, edPls), page: "new-releases" },
+    ];
+    if (webSession()) {
+      quickLinks.unshift({
+        title: t("Made For You"), subtitle: t("Personalized mixes and playlists"),
+        imageUrl: firstCover(homeRadio[0]?.playlists, edPls), page: `browse:page:${spotifyMadeForYouPage}`,
+      });
+    }
+    pushUnique({ title: t("Explore & My Music"), links: quickLinks });
+  }
+
+  // 4. Albums & artists below playlists (compact card grids).
+  for (const sec of cardShelves) {
+    if (!sec.playlists?.length) pushUnique(capShelf(sec, 10));
+  }
+  const newRelSec = musicSections.find((s) => s.albums?.length);
+  if (newRelSec) pushUnique({ ...capShelf(newRelSec, 10), morePage: newRelSec.morePage || "new-releases" });
+
+  return { title: raw.title, sections };
 }
 
 async function webHomeSectionPage(sectionId, startOffset = 0) {
@@ -869,7 +1045,7 @@ async function webHomeSectionPage(sectionId, startOffset = 0) {
     if (i === 2) morePage = `home:section:${sectionId}:${offset}`;
   }
   if (!sectionHasItems(out)) throw new Error("Spotify did not return this Home section");
-  return { title: title || "Home", sections: [{ ...out, ...(morePage ? { morePage } : {}) }] };
+  return { title: title || t("Home"), sections: [{ ...out, ...(morePage ? { morePage } : {}) }] };
 }
 
 async function webBrowseAll() {
@@ -902,14 +1078,24 @@ async function webBrowsePage(pageId, { fallbackTitle } = {}) {
   });
   const browse = data.browse;
   if (!browse) throw new Error("Spotify did not return this browse page");
-  const title = webText(browse.header?.title?.transformedLabel) || fallbackTitle || "Browse";
+  const rawTitle = webText(browse.header?.title?.transformedLabel);
+  const title = (rawTitle && t(rawTitle)) || fallbackTitle || t("Browse Playlists");
   const sections = itemsOf(browse.sections)
     .map((sec) => webHomeSection(sec, { morePrefix: "browse:section:" }))
     .filter(Boolean);
   if (!sections.length) {
-    sections.push({ empty: isZh() ? "该分类下暂无可浏览内容" : "Nothing available in this category right now" });
+    sections.push({ empty: t("Nothing available in this category right now") });
   }
   return { title, sections };
+}
+
+async function webCategoriesPage() {
+  const links = await webBrowseAll();
+  const { music, other } = sortMusicCategories(links);
+  const sections = [];
+  if (music.length) sections.push({ title: t("Music & Moods"), links: music });
+  if (other.length) sections.push({ title: t("More Categories"), links: other });
+  return { title: t("Browse Playlists"), subtitle: t("Moods, genres & curated playlists"), sections };
 }
 
 async function webDiscover() {
@@ -927,9 +1113,11 @@ async function webDiscover() {
     }
   }
   if (catsRes.status === "fulfilled" && catsRes.value.length) {
-    sections.push({ title: isZh() ? "浏览分类" : "Browse Categories", links: catsRes.value });
+    const { music, other } = sortMusicCategories(catsRes.value);
+    if (music.length) sections.push({ title: t("Music & Moods"), links: music });
+    if (other.length) sections.push({ title: t("More Categories"), links: other });
   }
-  return { title: isZh() ? "发现歌单" : "Discover", sections };
+  return { title: t("Browse Playlists"), sections };
 }
 
 async function webBrowseSection(sectionId, startOffset = 0) {
@@ -960,8 +1148,8 @@ async function webBrowseSection(sectionId, startOffset = 0) {
   }
   const section = sectionHasItems(out)
     ? { ...out, ...(morePage ? { morePage } : {}) }
-    : { empty: isZh() ? "该列表暂无内容" : "Nothing available in this list right now" };
-  return { title: title || (isZh() ? "歌单列表" : "Browse"), sections: [section] };
+    : { empty: t("Nothing available in this list right now") };
+  return { title: title || t("Browse Playlists"), sections: [section] };
 }
 
 const webSearchKinds = {
@@ -1119,33 +1307,182 @@ async function recentTracks() {
   return unique(r.items.map((i) => trackOf(i.track)).filter(Boolean));
 }
 
-// Spotify's public Web API gives no editorial shelves, so Web API Home combines
-// the listener's own history/library with public Web Player playlist shelves.
+// Playlist-first Home for both Web API and Web Player modes:
+// Section 0 holds a single compact hero vinyl featureCard; Section 1+ are visual
+// playlist, quick-link, album, and artist card grids (never a vertical track wall).
 export async function home() {
   if (webMode()) return webHome();
   if (!session()) throw fail("signIn");
   const results = await Promise.allSettled([
-    recentTracks().then((tracks) => ({ title: "Recently Played", tracks: tracks.slice(0, 20) })),
-    call("GET", "/me/top/tracks", { query: { limit: 20, time_range: "short_term" } }).then((page) => ({
-      title: "Your Top Tracks", tracks: itemsOf(page).map((t) => trackOf(t)).filter(Boolean),
-    })),
-    call("GET", "/me/top/artists", { query: { limit: 20 } }).then((page) => ({
-      title: "Your Top Artists", artists: itemsOf(page).map(artistOf).filter(Boolean),
-    })),
-    call("GET", "/me/albums", { query: { limit: 20 } }).then((page) => ({
-      title: "Saved Albums", albums: itemsOf(page).map((i) => albumOf(i?.album)).filter(Boolean),
-    })),
-    webHome().then((h) => h.sections.filter((s) => s.playlists?.length)),
+    recentTracks(),
+    call("GET", "/me/top/tracks", { query: { limit: 20, time_range: "short_term" } }).then((page) =>
+      itemsOf(page).map((tr) => trackOf(tr)).filter(Boolean)),
+    call("GET", "/me/top/artists", { query: { limit: 20 } }).then((page) =>
+      itemsOf(page).map(artistOf).filter(Boolean)),
+    call("GET", "/me/albums", { query: { limit: 20 } }).then((page) =>
+      itemsOf(page).map((i) => albumOf(i?.album)).filter(Boolean)),
+    webHomeRaw(),
+    webBrowsePage(spotifyMusicPage),
   ]);
   const apiResults = results.slice(0, 4);
   if (apiResults.every((r) => r.status === "rejected")) throw apiResults[0].reason;
-  const sections = results.filter((r) => r.status === "fulfilled").flatMap((r) => r.value);
-  return { title: "Home", sections: sections.filter(sectionHasItems) };
+
+  const recentList = results[0].status === "fulfilled" ? results[0].value : [];
+  const topTracks = results[1].status === "fulfilled" ? results[1].value : [];
+  const topArtists = results[2].status === "fulfilled" ? results[2].value : [];
+  const savedAlbumList = results[3].status === "fulfilled" ? results[3].value : [];
+  const publicHome = results[4].status === "fulfilled" ? results[4].value.sections : [];
+  const musicSections = results[5].status === "fulfilled" ? results[5].value.sections : [];
+
+  const sections = [];
+  const seen = new Set();
+  const pushUnique = (sec) => {
+    const key = sectionKey(sec);
+    if (key && seen.has(key)) return;
+    if (key) seen.add(key);
+    sections.push(sec);
+  };
+
+  // Section 0: compact vinyl hero card (never a second tracks wall below!).
+  let topTracksUsedAsHero = false;
+  if (recentList.length) {
+    pushUnique({
+      title: t("Recently Played"),
+      pageTitle: t("Recently Played"),
+      subtitle: t("Your recent Spotify listening history"),
+      tracks: recentList.slice(0, 20),
+      morePage: "recent",
+    });
+  } else if (topTracks.length) {
+    topTracksUsedAsHero = true;
+    pushUnique({
+      title: t("Your Top Tracks"),
+      pageTitle: t("Your Top Tracks"),
+      subtitle: t("Your most played songs"),
+      tracks: topTracks.slice(0, 20),
+      morePage: "top:tracks",
+    });
+  }
+
+  // Section 1+: Playlist discovery shelves immediately above the fold.
+  const editorialShelves = musicSections.filter((s) => s.playlists?.length);
+  const publicPlaylistShelves = publicHome.filter((s) => s.playlists?.length);
+  const chartShelves = publicPlaylistShelves.filter((s) => /chart|榜单|排行/i.test(s.title || ""));
+  const radioShelves = publicPlaylistShelves.filter((s) => !/chart|榜单|排行/i.test(s.title || ""));
+
+  const richEditorial = editorialShelves.filter((s) => s.playlists.length >= 4);
+  for (const sec of (richEditorial.length ? richEditorial : editorialShelves).slice(0, 2)) pushUnique(capShelf(sec, 10));
+  for (const sec of chartShelves) pushUnique({ ...capShelf(sec, 10), morePage: "charts" });
+  for (const sec of radioShelves) pushUnique(capShelf(sec, 10));
+
+  // Quick-access cards (moves Top Tracks & discovery links into clean cover cards).
+  const quickLinks = [];
+  if (topTracks.length && !topTracksUsedAsHero) {
+    quickLinks.push({
+      title: t("Your Top Tracks"), subtitle: t("Your most played songs"),
+      imageUrl: firstCover(topTracks), page: "top:tracks",
+    });
+  }
+  const newRelAlbums = musicSections.find((s) => s.albums?.length)?.albums || [];
+  const edPls = editorialShelves[0]?.playlists || radioShelves[0]?.playlists || [];
+  const chartPls = chartShelves[0]?.playlists || edPls;
+  if (editorialShelves.length || publicPlaylistShelves.length) {
+    quickLinks.push(
+      { title: t("Browse Playlists"), subtitle: t("Moods, genres & curated playlists"), imageUrl: firstCover(edPls, savedAlbumList), page: "categories" },
+      { title: t("Charts"), subtitle: t("Global & regional Top 50"), imageUrl: firstCover(chartPls, savedAlbumList), page: "charts" },
+      { title: t("New Releases"), subtitle: t("Fresh albums and weekly picks"), imageUrl: firstCover(newRelAlbums, edPls, savedAlbumList), page: "new-releases" },
+    );
+  }
+  if (quickLinks.length) pushUnique({ title: t("Explore & My Music"), links: quickLinks });
+
+  // Library albums & top artists as clean card grids.
+  if (savedAlbumList.length) pushUnique({ title: t("Saved Albums"), albums: savedAlbumList.slice(0, 10) });
+  if (topArtists.length) {
+    pushUnique({
+      title: t("Your Top Artists"),
+      artists: topArtists.slice(0, 10),
+      ...(topArtists.length > 10 ? { morePage: "top:artists" } : {}),
+    });
+  }
+  return { title: t("Home"), sections: sections.filter(sectionHasItems) };
+}
+
+async function browseRecentPage() {
+  if (webMode() || !session()) {
+    return { title: t("Recently Played"), sections: [{ empty: t("Personal listening stats require a Spotify Client ID in plugin settings.") }] };
+  }
+  const tracks = await recentTracks();
+  return {
+    title: t("Recently Played"),
+    subtitle: t("Your recent Spotify listening history"),
+    sections: [{ tracks, empty: t("No recent tracks yet") }],
+  };
+}
+
+async function browseTopPage(kind) {
+  if (webMode() || !session()) {
+    return { title: t("Your Top Tracks"), sections: [{ empty: t("Personal listening stats require a Spotify Client ID in plugin settings.") }] };
+  }
+  if (kind === "artists") {
+    const page = await call("GET", "/me/top/artists", { query: { limit: 50 } });
+    return {
+      title: t("Your Top Artists"),
+      subtitle: t("Artists you listen to most"),
+      sections: [{ artists: itemsOf(page).map(artistOf).filter(Boolean) }],
+    };
+  }
+  const [shortRes, medRes] = await Promise.allSettled([
+    call("GET", "/me/top/tracks", { query: { limit: 50, time_range: "short_term" } }),
+    call("GET", "/me/top/tracks", { query: { limit: 50, time_range: "medium_term" } }),
+  ]);
+  if (shortRes.status === "rejected" && medRes.status === "rejected") throw shortRes.reason;
+  const sections = [];
+  if (shortRes.status === "fulfilled") {
+    const tracks = itemsOf(shortRes.value).map((tr) => trackOf(tr)).filter(Boolean);
+    if (tracks.length) sections.push({ title: t("Recent Favorites"), tracks });
+  }
+  if (medRes.status === "fulfilled") {
+    const tracks = itemsOf(medRes.value).map((tr) => trackOf(tr)).filter(Boolean);
+    if (tracks.length) sections.push({ title: t("Long-Term Favorites"), tracks });
+  }
+  return { title: t("Your Top Tracks"), subtitle: t("Your most played songs"), sections };
+}
+
+async function browseProfilePage() {
+  const acc = await account();
+  if (!acc) throw fail("signIn");
+  const tasks = [playlists()];
+  if (!webMode() && session()) {
+    tasks.push(
+      call("GET", "/me/top/artists", { query: { limit: 10 } }).then((p) => itemsOf(p).map(artistOf).filter(Boolean)),
+      call("GET", "/me/top/tracks", { query: { limit: 15, time_range: "short_term" } }).then((p) => itemsOf(p).map((tr) => trackOf(tr)).filter(Boolean)),
+    );
+  }
+  const results = await Promise.allSettled(tasks);
+  const pls = results[0].status === "fulfilled" ? results[0].value : [];
+  const artists = results[1]?.status === "fulfilled" ? results[1].value : [];
+  const tracks = results[2]?.status === "fulfilled" ? results[2].value : [];
+  const sections = [];
+  if (pls.length) sections.push({ title: t("My Playlists"), playlists: pls.slice(0, 20) });
+  if (artists.length) sections.push({ title: t("Your Top Artists"), artists, morePage: "top:artists" });
+  if (tracks.length) sections.push({ title: t("Your Top Tracks"), tracks, morePage: "top:tracks" });
+  return {
+    title: acc.name || t("My Profile"),
+    subtitle: "Spotify",
+    imageUrl: acc.imageUrl,
+    sections,
+  };
 }
 
 export async function browse({ page }) {
+  if (page === "categories") return webCategoriesPage();
   if (page === "discover") return webDiscover();
-  if (page === "charts") return webBrowsePage(spotifyChartsPage, { fallbackTitle: isZh() ? "排行榜" : "Charts" });
+  if (page === "charts") return webBrowsePage(spotifyChartsPage, { fallbackTitle: t("Charts") });
+  if (page === "new-releases") return webBrowsePage(spotifyNewReleasesPage, { fallbackTitle: t("New Releases") });
+  if (page === "recent") return browseRecentPage();
+  if (page === "top" || page === "top:tracks") return browseTopPage("tracks");
+  if (page === "top:artists") return browseTopPage("artists");
+  if (page === "me") return browseProfilePage();
   let match = typeof page === "string" && page.match(/^browse:page:([A-Za-z0-9_-]+)$/);
   if (match) return webBrowsePage(match[1]);
   match = typeof page === "string" && page.match(/^browse:section:([A-Za-z0-9_-]+)(?::(\d+))?$/);
@@ -1153,6 +1490,101 @@ export async function browse({ page }) {
   match = typeof page === "string" && page.match(/^home:section:([A-Za-z0-9_-]+)(?::(\d+))?$/);
   if (match) return webHomeSectionPage(match[1], match[2] ? Number(match[2]) : 0);
   throw fail("unsupported", "Unknown Spotify browse page");
+}
+
+// Endless Radio stations backed by Spotify Radio & curated playlists.
+const stationCache = new Map();
+const stationCacheTTL = 30 * 60 * 1000;
+
+function shuffled(list) {
+  const out = [...list];
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+}
+
+export async function stations() {
+  const [homeRes, musicRes] = await Promise.allSettled([
+    webHomeRaw(),
+    webBrowsePage(spotifyMusicPage),
+  ]);
+  const pools = [];
+  if (homeRes.status === "fulfilled") {
+    const pls = homeRes.value.sections.filter((s) => s.playlists?.length);
+    const radios = pls.filter((s) => /radio|电台/i.test(s.title || ""));
+    pools.push(...radios.flatMap((s) => s.playlists), ...pls.flatMap((s) => s.playlists));
+  }
+  if (musicRes.status === "fulfilled") {
+    pools.push(...musicRes.value.sections.flatMap((s) => s.playlists || []));
+  }
+  const seen = new Set();
+  const out = [];
+  for (const p of pools) {
+    if (!p?.id || seen.has(p.id)) continue;
+    seen.add(p.id);
+    out.push({ id: p.id, name: p.name, description: p.description, imageUrl: p.imageUrl });
+    if (out.length >= 24) break;
+  }
+  if (!out.length && homeRes.status === "rejected") throw homeRes.reason;
+  return out;
+}
+
+export async function stationNext({ id }) {
+  const now = Date.now();
+  let entry = stationCache.get(id);
+  if (!entry || now - entry.fetchedAt > stationCacheTTL) {
+    const pl = await webPlaylist(id);
+    const playable = (pl.tracks || []).filter((tr) => !tr.unavailable);
+    if (!playable.length) return [];
+    entry = { tracks: shuffled(playable), cursor: 0, fetchedAt: now };
+    stationCache.set(id, entry);
+  }
+  const batchSize = 15;
+  if (entry.cursor >= entry.tracks.length) {
+    entry.tracks = shuffled(entry.tracks);
+    entry.cursor = 0;
+  }
+  const batch = entry.tracks.slice(entry.cursor, entry.cursor + batchSize);
+  entry.cursor += batch.length;
+  return batch;
+}
+
+// Search suggestions.
+export async function suggest({ query }) {
+  const q = (query || "").trim();
+  if (!q) return [];
+  const seen = new Set();
+  const out = [];
+  const add = (value) => {
+    const text = (value || "").trim();
+    if (!text) return;
+    const key = text.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(text);
+  };
+  if (!webMode() && session()) {
+    try {
+      const r = await call("GET", "/search", { query: { q, type: "artist,track,playlist", limit: 4 } });
+      for (const a of itemsOf(r.artists)) add(a?.name);
+      for (const tr of itemsOf(r.tracks)) add(tr?.name);
+      for (const pl of itemsOf(r.playlists)) add(pl?.name);
+      return out.slice(0, 8);
+    } catch {}
+  }
+  const [artistsRes, tracksRes] = await Promise.allSettled([
+    webSearch({ query: q, kind: "artists", offset: 0 }),
+    webSearch({ query: q, kind: "tracks", offset: 0 }),
+  ]);
+  if (artistsRes.status === "fulfilled") {
+    for (const a of (artistsRes.value.artists || []).slice(0, 4)) add(a.name);
+  }
+  if (tracksRes.status === "fulfilled") {
+    for (const tr of (tracksRes.value.tracks || []).slice(0, 6)) add(tr.name);
+  }
+  return out.slice(0, 8);
 }
 
 export async function recent() {

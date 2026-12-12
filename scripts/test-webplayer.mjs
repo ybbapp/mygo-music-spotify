@@ -135,7 +135,7 @@ for (const manual of ["", "opaque=", "Cookie: other=1; sp_dc=opaque=; sp_key=unu
         } } });
       },
     });
-    assert.deepEqual(await plugin.signIn(), { id: "listener", name: "Listener", imageUrl: "https://example.test/avatar" });
+    assert.deepEqual(await plugin.signIn(), { id: "listener", name: "Listener", imageUrl: "https://example.test/avatar", page: "me" });
     assert.equal(storage.get("web:sp_dc"), "opaque=");
     assert.equal(storage.get("web:me"), "listener");
     assert.equal(storage.has("session"), false);
@@ -235,7 +235,7 @@ test("anonymous browsing parses partial Home, all search kinds and real catalog 
   } });
   const home = await plugin.home();
   assert.equal(home.title, "Welcome");
-  assert.deepEqual(home.sections.map((s) => s.title), ["For you", "Discover Weekly"]);
+  assert.deepEqual(home.sections.map((s) => s.title), ["For you", "Discover Weekly", "Explore & My Music"]);
   assert.equal(home.sections[0].tracks[0].name, song.name);
   assert.equal(home.sections[0].playlists[0].name, "Daily Mix");
   assert.equal(home.sections[0].artists[0].imageUrl, "artist.jpg");
@@ -579,14 +579,14 @@ test("browse supports Discover, Charts, category drill-down, See All pagination,
   });
 
   const discover = await plugin.browse({ page: "discover" });
-  assert.equal(discover.title, "发现歌单");
-  assert.deepEqual(discover.sections.map((s) => s.title), ["Playlists from our Editors", "浏览分类"]);
+  assert.equal(discover.title, "分类歌单");
+  assert.deepEqual(discover.sections.map((s) => s.title), ["编辑精选歌单", "热门曲风与场景"]);
   assert.equal(discover.sections[0].playlists[0].description, "Chill & study click here '26");
   assert.equal(discover.sections[0].morePage, "browse:section:ed1");
   assert.deepEqual(discover.sections[1].links.map((l) => l.page), ["browse:page:pop123", "browse:page:empty1"]);
 
   const charts = await plugin.browse({ page: "charts" });
-  assert.equal(charts.title, "Charts");
+  assert.equal(charts.title, "排行榜");
   assert.equal(charts.sections[0].playlists[0].id, "list1");
 
   const pop = await plugin.browse({ page: "browse:page:pop123" });
@@ -604,7 +604,7 @@ test("browse supports Discover, Charts, category drill-down, See All pagination,
   assert.equal(expanded.sections[0].morePage, "browse:section:popsec:3");
 
   const home = await plugin.home();
-  assert.equal(home.sections[0].morePage, "home:section:radio1");
+  assert.equal(home.sections.find((s) => s.title === "热门电台歌单").morePage, "home:section:radio1");
   const homeMore = await plugin.browse({ page: "home:section:radio1" });
   assert.equal(homeMore.title, "Popular radio");
   assert.deepEqual(homeMore.sections[0].playlists.map((p) => p.id), ["r0", "r1"]);
@@ -638,7 +638,7 @@ test("Web API mode falls back to Web Player for 404/403 editorial playlists and 
   });
 
   const home = await plugin.home();
-  assert.deepEqual(home.sections.map((s) => s.title), ["Your Top Tracks", "Featured Charts"]);
+  assert.deepEqual(home.sections.map((s) => s.title), ["Your Top Tracks", "Featured Charts", "Explore & My Music"]);
   assert.equal(home.sections[1].playlists[0].id, "list1");
 
   const pl = await plugin.playlist({ id: "editorial1" });
@@ -661,4 +661,123 @@ test("Web API Home still rejects when all Web API shelves fail even if public di
     },
   });
   await assert.rejects(plugin.home(), /Service unavailable/);
+});
+
+test("Web API Home keeps playlists above the fold with zero track-list walls below Section 0", async (t) => {
+  const { plugin } = await setup(t, {
+    language: "zh-CN",
+    settings: { clientId: "official" },
+    stored: { session: spotifyAPI },
+    route({ url, body }) {
+      if (url.pathname === "/v1/me/player/recently-played") return json(page([{ track: apiTrack }]));
+      if (url.pathname === "/v1/me/top/tracks") return json(page([{ ...apiTrack, id: "top1", name: "Top Hit" }]));
+      if (url.pathname === "/v1/me/top/artists") return json(page([{ id: "ar1", name: "Fav Artist", images: [{ url: "ar.jpg" }] }]));
+      if (url.pathname === "/v1/me/albums") return json(page([{ album: apiTrack.album }]));
+      if (body?.operationName === "home") {
+        return response({ home: {
+          greeting: { transformedLabel: "Good evening" },
+          sectionContainer: { sections: page([
+            { uri: "spotify:section:radio1", data: { title: { transformedLabel: "Popular radio" } }, sectionItems: page([tile(playlist)], 25) },
+            { uri: "spotify:section:charts1", data: { title: { transformedLabel: "Featured Charts" } }, sectionItems: page([tile({ ...playlist, uri: "spotify:playlist:chart1", name: "Top 50" })], 4) },
+          ]) },
+        } });
+      }
+      if (body?.operationName === "browsePage") {
+        return response({ browse: {
+          header: { title: { transformedLabel: "Music" } },
+          sections: page([
+            { uri: "spotify:section:ed1", data: { title: { transformedLabel: "Playlists from our Editors" } }, sectionItems: page([tile({ ...playlist, uri: "spotify:playlist:ed1", name: "Today's Top Hits" })], 40) },
+          ]),
+        } });
+      }
+    },
+  });
+
+  const home = await plugin.home();
+  assert.equal(home.title, "发现音乐");
+  assert.equal(home.sections[0].title, "最近播放");
+  assert.equal(home.sections[0].tracks.length, 1);
+  assert.equal(home.sections.slice(1).some((s) => s.tracks?.length), false);
+  assert.equal(home.sections[1].title, "编辑精选歌单");
+  assert.equal(home.sections[1].playlists[0].id, "ed1");
+  assert.equal(home.sections[2].title, "精选榜单");
+  assert.equal(home.sections[2].morePage, "charts");
+  assert.equal(home.sections[3].title, "热门电台歌单");
+  const quick = home.sections.find((s) => s.links?.length);
+  assert.ok(quick.links.some((l) => l.page === "top:tracks" && l.title === "最常收听"));
+  assert.ok(quick.links.some((l) => l.page === "categories"));
+  assert.ok(quick.links.some((l) => l.page === "new-releases"));
+});
+
+test("categories puts music moods before podcasts/audiobooks, and stations/suggest/profile work", async (t) => {
+  const { plugin } = await setup(t, {
+    language: "zh-CN",
+    stored: { "web:sp_dc": "opaque", "web:me": "listener" },
+    route({ body }) {
+      switch (body?.operationName) {
+        case "browseAll":
+          return response({ browseStart: { sections: page([{ sectionItems: page([
+            browseCard("pod1", "Podcasts"),
+            browseCard("book1", "Audiobooks"),
+            browseCard("rock1", "Rock"),
+            browseCard("pop1", "Pop"),
+            browseCard("mood1", "Mood"),
+          ]) }]) } });
+        case "browsePage":
+          if (body.variables.uri === "spotify:page:0JQ5DAqbMKFGaKcChsSgUO") {
+            return response({ browse: {
+              header: { title: { transformedLabel: "New Releases" } },
+              sections: page([
+                { uri: "spotify:section:nr1", data: { title: { transformedLabel: "New music" } }, sectionItems: page([tile(playlist)], 1) },
+              ]),
+            } });
+          }
+          return response({ browse: { header: { title: { transformedLabel: "Music" } }, sections: page([]) } });
+        case "home":
+          return response({ home: {
+            greeting: { transformedLabel: "Good evening" },
+            sectionContainer: { sections: page([
+              { uri: "spotify:section:rad", data: { title: { transformedLabel: "Popular radio" } }, sectionItems: page([tile(playlist)], 1) },
+            ]) },
+          } });
+        case "fetchPlaylist":
+          return response({ playlistV2: {
+            ...playlist,
+            content: page([{ itemV2: wrap(song) }, { itemV2: wrap(tune) }], 2),
+          } });
+        case "searchArtists":
+          return response({ searchV2: { artists: page([wrap(artist)]) } });
+        case "searchTracks":
+          return response({ searchV2: { tracksV2: page([{ item: wrap(song) }]) } });
+        case "profileAttributes":
+          return response({ me: { profile: { username: "listener", name: "Listener", avatar: { sources: [{ url: "av.jpg" }] } } } });
+        case "libraryV3":
+          return response({ me: { libraryV3: page([{ item: wrap(playlist) }], 1) } });
+      }
+    },
+  });
+
+  const cats = await plugin.browse({ page: "categories" });
+  assert.deepEqual(cats.sections.map((s) => s.title), ["热门曲风与场景", "更多分类"]);
+  assert.deepEqual(cats.sections[0].links.map((l) => l.title), ["Pop", "Mood", "Rock"]);
+  assert.deepEqual(cats.sections[1].links.map((l) => l.title), ["Podcasts", "Audiobooks"]);
+
+  const nr = await plugin.browse({ page: "new-releases" });
+  assert.equal(nr.title, "新歌速递");
+  assert.equal(nr.sections[0].playlists[0].id, "list1");
+
+  const sts = await plugin.stations();
+  assert.equal(sts.length, 1);
+  assert.equal(sts[0].id, "list1");
+  const batch = await plugin.stationNext({ id: "list1" });
+  assert.deepEqual(batch.map((tr) => tr.id), ["song1"]);
+
+  const sugs = await plugin.suggest({ query: "sample" });
+  assert.deepEqual(sugs, ["Sample Artist", "Sample Song"]);
+  assert.deepEqual(await plugin.suggest({ query: "   " }), []);
+
+  const me = await plugin.browse({ page: "me" });
+  assert.equal(me.title, "Listener");
+  assert.equal(me.imageUrl, "av.jpg");
+  assert.equal(me.sections[0].playlists[0].id, "list1");
 });

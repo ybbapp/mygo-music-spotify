@@ -1,6 +1,12 @@
 {
-  "Discover": "发现歌单",
+  "Discover": "发现音乐",
+  "Browse Playlists": "分类歌单",
   "Charts": "排行榜",
+  "New Releases": "新歌速递",
+  "Radio": "漫游电台",
+  "Liked Songs": "我喜欢的音乐",
+  "Saved Albums": "收藏的专辑",
+  "Podcasts": "我的播客",
   "Spotify": "Spotify 连接",
   "Client ID (Optional)": "Client ID（可选）",
   "Leave blank for Web Player. Paste a Spotify Developer Client ID (redirect http://127.0.0.1:43110/callback) to use the official Web API.": "留空默认使用网页端登录；填写自建应用 Client ID（回调 http://127.0.0.1:43110/callback）则切换官方 Web API。",

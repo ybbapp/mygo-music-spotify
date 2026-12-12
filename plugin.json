@@ -53,11 +53,13 @@
     }
   ],
   "navigation": [
-    { "builtin": "home" },
-    { "title": "Discover", "page": "discover", "icon": "star" },
+    { "builtin": "home", "title": "Discover" },
+    { "title": "Browse Playlists", "page": "categories", "icon": "playlist" },
     { "title": "Charts", "page": "charts", "icon": "chart" },
-    { "builtin": "liked" },
-    { "builtin": "savedAlbums" },
-    { "builtin": "shows" }
+    { "title": "New Releases", "page": "new-releases", "icon": "calendar" },
+    { "builtin": "stations", "title": "Radio" },
+    { "builtin": "liked", "title": "Liked Songs" },
+    { "builtin": "savedAlbums", "title": "Saved Albums" },
+    { "builtin": "shows", "title": "Podcasts" }
   ]
 }
