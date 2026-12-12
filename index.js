@@ -1873,7 +1873,7 @@ async function spotifyLyrics(id) {
   });
 }
 
-const lrclibHeaders = { "user-agent": "mygo-music-spotify/0.5.1" };
+const lrclibHeaders = { "user-agent": "mygo-music-spotify/0.6.0" };
 
 async function lrclibLyrics(t) {
   const query = new URLSearchParams({

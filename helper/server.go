@@ -135,7 +135,7 @@ func (s *audioServer) health() healthResponse {
 		OK:        true,
 		Ready:     ready,
 		Auth:      auth,
-		Version:   "0.5.1",
+		Version:   "0.6.0",
 		Timestamp: time.Now().Unix(),
 	}
 }
